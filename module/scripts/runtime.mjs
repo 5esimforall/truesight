@@ -22,10 +22,10 @@ function compendiumPackId(item) {
 
 /** QI defines index scope; Foundry permissions are checked again before any
  * persisted relation is materialized. Never load documents to resolve access. */
-export function permitted(item, game) {
+export function permitted(item, game, packs = game?.packs) {
   const uuid = item?.uuid ?? '';
   const packId = compendiumPackId(item);
-  if (packId) return game.packs.get(packId)?.visible === true;
+  if (packId) return packs?.get?.(packId)?.visible === true;
   const dot1 = uuid.indexOf('.');
   if (dot1 > 0) {
     const type = uuid.slice(0, dot1);
@@ -75,11 +75,12 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     build:async isCurrent=>{
       if(service.disposed||!quickInsert()?.hasIndex)return;
       // Never pass records outside this client's visible index to a provider.
+      const packs = resolvePacks();
       const rows = quickInsert().search('', () => true, Number.MAX_SAFE_INTEGER);
       const visibleItems = [];
       for (let i = 0; i < rows.length; i++) {
         const item = rows[i].item;
-        if (permitted(item, game)) visibleItems.push(item);
+        if (permitted(item, game, packs)) visibleItems.push(item);
       }
       const changed = await external.refresh(visibleItems);
       if(changed&&isCurrent()&&!service.disposed)service.invalidate('provider-ready',['identity','names']);
@@ -90,6 +91,94 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     return providerQueue.request();
   };
   const providers = new Map();
+  const packProviders = new Map();
+  const resolvePackCollectionId = (key, pack) => {
+    if (typeof key === 'string' && key) return key;
+    if (typeof pack?.collection === 'string' && pack.collection) return pack.collection;
+    return null;
+  };
+  const addProviderEntries = (extra, primary, source) => {
+    if (!source || typeof source !== 'object') return;
+    if (typeof source.entries === 'function') {
+      for (const entry of source.entries()) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [rawKey, pack] = entry;
+        const id = resolvePackCollectionId(rawKey, pack);
+        if (!id || !pack || typeof pack !== 'object') continue;
+        if (primary?.get?.(id) !== undefined || extra.has(id)) continue;
+        extra.set(id, pack);
+      }
+      return;
+    }
+    if (typeof source[Symbol.iterator] === 'function') {
+      for (const entry of source) {
+        if (Array.isArray(entry) && entry.length >= 2) {
+          const [rawKey, pack] = entry;
+          const id = resolvePackCollectionId(rawKey, pack);
+          if (!id || !pack || typeof pack !== 'object') continue;
+          if (primary?.get?.(id) !== undefined || extra.has(id)) continue;
+          extra.set(id, pack);
+        } else if (entry && typeof entry === 'object') {
+          const id = resolvePackCollectionId(null, entry);
+          if (!id || primary?.get?.(id) !== undefined || extra.has(id)) continue;
+          extra.set(id, entry);
+        }
+      }
+      return;
+    }
+    if (typeof source.values === 'function') {
+      for (const pack of source.values()) {
+        const id = resolvePackCollectionId(null, pack);
+        if (!id || !pack || typeof pack !== 'object') continue;
+        if (primary?.get?.(id) !== undefined || extra.has(id)) continue;
+        extra.set(id, pack);
+      }
+    }
+  };
+  const resolvePacks = () => {
+    const primary = game.packs;
+    if (packProviders.size === 0) return primary;
+    const extra = new Map();
+    for (const provider of packProviders.values()) {
+      try {
+        const provided = typeof provider === 'function' ? provider() : provider;
+        addProviderEntries(extra, primary, provided);
+      } catch (error) {
+        console.warn('Truesight | Pack provider read failed', error);
+      }
+    }
+    if (extra.size === 0) return primary;
+    const composite = {
+      get: id => primary?.get?.(id) ?? extra.get(id),
+      has: id => primary?.get?.(id) !== undefined || extra.has(id),
+      *entries() {
+        const seen = new Set();
+        if (typeof primary?.entries === 'function') {
+          for (const [id, pack] of primary.entries()) {
+            seen.add(id);
+            yield [id, pack];
+          }
+        } else if (typeof primary?.values === 'function') {
+          for (const pack of primary.values()) {
+            const id = resolvePackCollectionId(null, pack);
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            yield [id, pack];
+          }
+        }
+        for (const [id, pack] of extra.entries()) {
+          if (!seen.has(id)) yield [id, pack];
+        }
+      },
+      *values() {
+        for (const [, pack] of this.entries()) yield pack;
+      },
+      [Symbol.iterator]() {
+        return this.values();
+      }
+    };
+    return composite;
+  };
   let indexing = false, failure = null;
   const subscriptions = [];
   const documentTypes = [...new Set([
@@ -161,15 +250,16 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       }
       // A cached index never substitutes for current permission checks. Verify
       // current visibility of every referenced pack and non-pack record first.
+      const packs = resolvePacks();
       if (visible !== null) {
         let unchanged = true;
         for (let i = 0; i < uniquePackIds.length; i++) {
           const packId = uniquePackIds[i];
-          if ((game.packs.get(packId)?.visible === true) !== packVis.get(packId)) { unchanged = false; break; }
+          if ((packs?.get?.(packId)?.visible === true) !== packVis.get(packId)) { unchanged = false; break; }
         }
         if (unchanged) {
           for (let i = 0; i < nonPackIndices.length; i++) {
-            if (permitted(indexed[nonPackIndices[i]].item, game) !== nonPackVis[i]) { unchanged = false; break; }
+            if (permitted(indexed[nonPackIndices[i]].item, game, packs) !== nonPackVis[i]) { unchanged = false; break; }
           }
         }
         if (unchanged) {
@@ -178,13 +268,13 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       }
       for (let i = 0; i < uniquePackIds.length; i++) {
         const packId = uniquePackIds[i];
-        packVis.set(packId, game.packs.get(packId)?.visible === true);
+        packVis.set(packId, packs?.get?.(packId)?.visible === true);
       }
       const nonPackAllow = nonPackIndices.length ? new Uint8Array(indexed.length) : null;
       nonPackVis = new Array(nonPackIndices.length);
       for (let i = 0; i < nonPackIndices.length; i++) {
         const idx = nonPackIndices[i];
-        const allow = permitted(indexed[idx].item, game);
+        const allow = permitted(indexed[idx].item, game, packs);
         nonPackVis[i] = allow;
         if (allow) nonPackAllow[idx] = 1;
       }
@@ -196,10 +286,14 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       if (!visible || visible.length !== next.length || visible.some((row, i) => row !== next[i])) visible = next;
       return {status: 'ready', results: visible, revision: visible, dirty: lastDirty, full: lastDirty === null};
     },
-    environment: () => ({packs: game.packs, collections: game.collections, items: game.items, actors: game.actors, modules: game.modules, system: game.system, world: game.world,
-      externalIdentities: external.records, lang: game.i18n.lang, localize: name => game.i18n.localize(name), sourceBooks: config.DND5E?.sourceBooks,
-      publications: game.system.id === 'dnd5e' ? undefined : [], publicationProviders: providers,
-      externalPublications: {titles: parser()?.SOURCE_JSON_TO_FULL, abbreviations: parser()?.SOURCE_JSON_TO_ABV, dates: parser()?.SOURCE_JSON_TO_DATE}}),
+    environment: () => {
+      const env = {packs: resolvePacks(), collections: game.collections, items: game.items, actors: game.actors, modules: game.modules, system: game.system, world: game.world,
+        externalIdentities: external.records, lang: game.i18n.lang, localize: name => game.i18n.localize(name), sourceBooks: config.DND5E?.sourceBooks,
+        publications: game.system.id === 'dnd5e' ? undefined : [], publicationProviders: providers,
+        externalPublications: {titles: parser()?.SOURCE_JSON_TO_FULL, abbreviations: parser()?.SOURCE_JSON_TO_ABV, dates: parser()?.SOURCE_JSON_TO_DATE}};
+      Object.defineProperty(env, 'clientPacks', {value: game.packs, enumerable: false, configurable: true});
+      return env;
+    },
     load: () => game.settings.get(MODULE_ID, key),
     save: async (state, {revision, reason, expectedReview}) => {
       publisher.begin();
@@ -234,6 +328,23 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
   service.unregisterPublications = id => {
     const removed = providers.delete(id);
     if (removed) service.invalidate('sources', ['sources']);
+    return removed;
+  };
+  service.registerPackProvider = (id, provider) => {
+    if (typeof id !== 'string' || !id.trim() || (!provider || (typeof provider !== 'object' && typeof provider !== 'function'))) {
+      throw new TypeError('Expected a pack provider id and collection or resolver');
+    }
+    packProviders.set(id, provider);
+    dirtyUuids = null;
+    service.invalidate('pack-provider', ['identity', 'names', 'access', 'sources'], {packs: true, index: true, incremental: false, defer: false});
+    return () => packProviders.get(id) === provider && service.unregisterPackProvider(id);
+  };
+  service.unregisterPackProvider = id => {
+    const removed = packProviders.delete(id);
+    if (removed) {
+      dirtyUuids = null;
+      service.invalidate('pack-provider', ['identity', 'names', 'access', 'sources'], {packs: true, index: true, incremental: false, defer: false});
+    }
     return removed;
   };
   const on = (name, callback) => subscriptions.push([name, hooks.on(name, callback)]);
@@ -302,6 +413,6 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       // QI may return while another build runs. Its completion hook owns ready.
     } catch (error) { indexing = false; failure = String(error); service.invalidate('index-failed'); }
   };
-  service.destroy = () => { providerQueue.stop(); external.stop(); publisher.destroy(); service.dispose(); indexed = visible = rowPackIds = uniquePackIds = nonPackIndices = packVis = nonPackVis = null; for (const [name, id] of subscriptions) hooks.off(name, id); };
+  service.destroy = () => { providerQueue.stop(); external.stop(); publisher.destroy(); service.dispose(); packProviders.clear(); indexed = visible = rowPackIds = uniquePackIds = nonPackIndices = packVis = nonPackVis = null; for (const [name, id] of subscriptions) hooks.off(name, id); };
   return service;
 }

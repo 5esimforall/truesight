@@ -572,6 +572,8 @@ export interface TruesightCatalogApi {
   readonly openReview: (options?: OpenReviewOptions) => unknown;
   readonly registerPublications: (id: string, records: readonly PublicationInput[]) => () => boolean;
   readonly unregisterPublications: (id: string) => boolean;
+  readonly registerPackProvider: (id: string, provider: PackProviderInput) => () => boolean;
+  readonly unregisterPackProvider: (id: string) => boolean;
   readonly sourceEnvironment: () => SourceEnvironment;
 }
 
@@ -656,6 +658,16 @@ export interface PackLike {
   index?: PackIndexLike | null;
   getIndex?(options: { fields: string[] }): Promise<PackIndexLike>;
 }
+
+export interface VirtualPackLike extends SourcePackLike, PackLike {
+  collection?: string;
+  getDocument?(id: string): Promise<unknown>;
+}
+
+export type PackProviderInput =
+  | LookupCollection<VirtualPackLike>
+  | Iterable<[string, VirtualPackLike]>
+  | (() => LookupCollection<VirtualPackLike> | Iterable<[string, VirtualPackLike]> | null | undefined);
 
 export interface PackMapLike {
   get(id: string): PackLike | undefined;

@@ -971,3 +971,103 @@ test('lazy nameEvidence skips normal reads and planAliases handles single-to-mul
   assert.equal(plan.report.conflicts.some(c => c.displayName === '无英名' && c.reason === 'unknown-original'), true);
   assert.equal(plan.report.unsupported, 1);
 });
+
+test('virtual pack providers integrate behind game.packs for permissions, source metadata, rule evidence, and names corpus', async t => {
+  const f = runtimeFixture();
+  f.qi.hasIndex = true;
+  const oldGame = globalThis.game;
+  t.after(() => {
+    globalThis.game = oldGame;
+    f.service.destroy();
+  });
+  globalThis.game = f.game;
+  connectCatalog(f.service);
+
+  const coldUuid = 'Compendium.cold-mod.spells.Item.cold1';
+  const coldItem = {
+    item: {
+      uuid: coldUuid,
+      package: 'cold-mod.spells',
+      packageName: 'Cold Spells',
+      name: '冷库火球',
+      originalName: 'Cold Fireball',
+      documentType: 'Item',
+      subType: 'spell',
+      system: {identifier: 'cold-fireball', source: {rules: '2014', book: 'CUSTOMBOOK'}, level: 3, school: 'evo'}
+    }
+  };
+  f.rows.push(coldItem);
+
+  // Without provider, cold pack missing from game.packs is excluded
+  assert.equal(f.service.read().entries.has(coldUuid), false);
+
+  let visible = true;
+  const coldRow = {
+    _id: 'cold1',
+    uuid: coldUuid,
+    name: '冷库火球',
+    type: 'spell',
+    originalName: 'Cold Fireball',
+    system: {identifier: 'cold-fireball', source: {rules: '2014', book: 'CUSTOMBOOK'}, level: 3, school: 'evo'},
+    flags: {babele: {originalName: 'Cold Fireball'}}
+  };
+  const coldIndex = new Map([['cold1', coldRow]]);
+  const makeProvider = (title, ruleText) => new Map([
+    ['cold-mod.spells', {
+      collection: 'cold-mod.spells',
+      get visible() { return visible; },
+      documentName: 'Item',
+      title,
+      metadata: {packageName: 'cold-mod', packageType: 'module', label: title, flags: {dnd5e: {sourceBook: 'CUSTOMBOOK'}}},
+      index: coldIndex,
+      getIndex: async () => coldIndex,
+      getDocument: async id => (id === 'cold1' ? {_id: 'cold1', system: {description: {value: ruleText}}} : null)
+    }],
+    // Must NEVER shadow an existing hot pack in game.packs
+    ['fixture.spells', {
+      visible: false,
+      documentName: 'Item',
+      title: 'Shadow Attempt',
+      metadata: {packageName: 'shadow', label: 'Shadow'}
+    }]
+  ]);
+
+  const events = [];
+  f.hooks.on('truesightChanged', ev => events.push(ev));
+
+  const disposeFirst = f.service.registerPackProvider('cold-fish', makeProvider('Old Cold Spells', '<p>Old text</p>'));
+  const disposeSecond = f.service.registerPackProvider('cold-fish', () => makeProvider('Cold Spells Vault', '<p>Cold boom rule text</p>'));
+  // Stale disposer cannot remove replacement provider
+  assert.equal(disposeFirst(), false);
+
+  // Catalog reads cold item with pack sourceBook fallback and hot game.packs precedence preserved
+  const catalogView = f.service.read();
+  assert.equal(catalogView.entries.size, 7);
+  const coldEntry = catalogView.entries.get(coldUuid);
+  assert.ok(coldEntry);
+  assert.equal(coldEntry.evidence.source.status, 'confirmed');
+  assert.equal(events.some(e => catalog.affects(e, ['identity', 'names', 'access', 'sources'])), true);
+
+  // Rule evidence reads virtual pack on demand
+  const evidence = await f.service.loadRuleEvidence([coldUuid]);
+  assert.equal(evidence[0].status, 'ready');
+  assert.equal(evidence[0].text, 'Cold boom rule text');
+
+  // Names corpus includes visible virtual pack
+  const corpus = await core.loadCorpus();
+  assert.equal(corpus.indexes.has('cold-mod.spells'), true);
+  assert.equal(corpus.indexes.get('cold-mod.spells').get('cold1').originalName, 'Cold Fireball');
+
+  // Dynamic visibility toggle removes cold item without re-scanning QI and drops corpus entry
+  visible = false;
+  assert.equal(f.service.read().entries.has(coldUuid), false);
+  assert.equal(corpus.isAccessCurrent(), false);
+  const hiddenCorpus = await core.loadCorpus();
+  assert.equal(hiddenCorpus.indexes.has('cold-mod.spells'), false);
+
+  // Disposing active provider cleanly removes virtual packs and invalidates catalog
+  visible = true;
+  assert.equal(disposeSecond(), true);
+  assert.equal(disposeSecond(), false);
+  assert.equal(f.service.read().entries.has(coldUuid), false);
+});

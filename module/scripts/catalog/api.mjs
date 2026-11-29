@@ -47,5 +47,7 @@ export const catalog = Object.freeze(/** @type {TruesightCatalogApi} */ ({
   openReview: options => { current().assertManager(); return openReview(options); },
   registerPublications: (id, records) => current().registerPublications(id, records),
   unregisterPublications: id => current().unregisterPublications(id),
+  registerPackProvider: (id, provider) => current().registerPackProvider(id, provider),
+  unregisterPackProvider: id => current().unregisterPackProvider(id),
   sourceEnvironment: () => current().environment()
 }));

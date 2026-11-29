@@ -213,9 +213,20 @@ export function createCorpusLoader({key, accessKey, read}) {
 }
 
 const loaders = new WeakMap();
+function resolveClientPacks(game) {
+  try {
+    const env = catalog.sourceEnvironment();
+    if (env && env.clientPacks === game?.packs && env.packs) return env.packs;
+  } catch {
+    // Catalog runtime may be disconnected in isolated unit tests.
+  }
+  return game.packs;
+}
 function packEntriesSummary(game) {
   const out = [];
-  for (const [id, pack] of game.packs.entries()) out.push([id, pack.visible, pack.documentName]);
+  const packs = resolveClientPacks(game);
+  if (!packs) return out;
+  for (const [id, pack] of packs.entries()) out.push([id, pack.visible, pack.documentName]);
   return out;
 }
 function accessContextKey(game) {
@@ -292,13 +303,14 @@ export function loadCorpus(options = {}) {
         } catch (cause) {
           throw Object.assign(new Error('Grouping unavailable', {cause}), {source: 'truesight'});
         }
+        const packs = resolveClientPacks(client);
         const nextPackKey = packSnapshotKey(client, fields);
         let packData = cachedPacks?.key === nextPackKey
-          && !cachedPacks.visibleIds.some(id => client.packs.get(id)?.visible !== true)
+          && !cachedPacks.visibleIds.some(id => packs.get(id)?.visible !== true)
           ? cachedPacks.data : null;
         if (!packData) {
           cachedPacks = null;
-          packData = await readPackIndexes(client.packs, fields);
+          packData = await readPackIndexes(packs, fields);
           if (packSnapshotKey(client, fields) === nextPackKey) cachedPacks = {key: nextPackKey, visibleIds: packData.visibleIds, data: packData};
         }
         const nextTitleKey = titleSnapshotKey(client);
@@ -310,8 +322,9 @@ export function loadCorpus(options = {}) {
           titleIndex = await fetchTitleIndex(client);
           if (titleSnapshotKey(client) === nextTitleKey) cachedTitles = {key: nextTitleKey, data: titleIndex};
         }
-        if (packData.visibleIds.some(id => client.packs.get(id)?.visible !== true)
-          || [...client.packs.entries()].some(([id, pack]) => pack.visible && pack.documentName === 'Item' && !packData.indexes.has(id))) {
+        const livePacks = resolveClientPacks(client);
+        if (packData.visibleIds.some(id => livePacks.get(id)?.visible !== true)
+          || [...livePacks.entries()].some(([id, pack]) => pack.visible && pack.documentName === 'Item' && !packData.indexes.has(id))) {
           throw Object.assign(new Error('Permissions changed while reading indexes'), {source: 'truesight'});
         }
         const localOut = [];
