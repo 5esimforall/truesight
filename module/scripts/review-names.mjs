@@ -1,13 +1,49 @@
+// @ts-check
 /** Render diagnostic name relationships without changing reviewed membership. */
+/**
+ * @typedef {import('../../types/api-v1.d.ts').CatalogPreview} CatalogPreview
+ * @typedef {import('../../types/api-v1.d.ts').CatalogReadResult} CatalogReadResult
+ * @typedef {import('../../types/api-v1.d.ts').NameDecisionRequest} NameDecisionRequest
+ * @typedef {import('../../types/api-v1.d.ts').RuleEvidenceResult} RuleEvidenceResult
+ * @typedef {import('../../types/api-v1.d.ts').TruesightCatalogApi} TruesightCatalogApi
+ * @typedef {{
+ *   <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, cls?: string): HTMLElementTagNameMap[K];
+ * }} NodeFactory
+ * @typedef {{
+ *   row: { key: string; name: string };
+ *   detail: HTMLElement;
+ *   view: CatalogReadResult;
+ *   previewId?: string;
+ *   catalog: TruesightCatalogApi;
+ *   t: (key: string, data?: object) => string;
+ *   node: NodeFactory;
+ *   button: (key: string, action: () => void | Promise<void>) => HTMLButtonElement;
+ *   member: (id: string) => HTMLElement;
+ *   onDecision: (request: NameDecisionRequest) => void;
+ *   drafts: Map<string, string>;
+ *   pairOffset?: number;
+ *   onPairPage: (offset: number) => void;
+ *   ruleEvidence?: Map<string, RuleEvidenceResult>;
+ * }} RenderNameSetOptions
+ */
+/** @param {RenderNameSetOptions} options */
 export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,member,onDecision,drafts,pairOffset=0,onPairPage,ruleEvidence=new Map()}) {
   const set=catalog.readNameSet(row.key,{previewId,offset:pairOffset});
+  /** @param {unknown} value @returns {string} */
   const format=value=>value==null||value===''?t('Names.Unknown'):typeof value==='object'?JSON.stringify(value):String(value);
-  const label=id=>`${set.members.indexOf(id)+1}. ${view.entries.get(id)?.names?.[0]??id}`;
+  /** @param {string} id @returns {string} */
+  const label=id=>{
+    const entry=view.entries.get(id);
+    const name=entry&&'names' in entry?entry.names[0]:undefined;
+    return `${set.members.indexOf(id)+1}. ${name??id}`;
+  };
+  /** @param {string[]} ids */
   const loadRules=async ids=>{
     const generation=catalog.getStatus().generation;
     const values=await catalog.loadRuleEvidence(ids);
     if(catalog.getStatus().generation===generation)for(const value of values)ruleEvidence.set(value.uuid,value);
   };
+  /** @param {string} id */
   const ruleContent=(id,{load=true}={})=>{
     const rules=node('section',null,'ts-rule-evidence'),content=ruleEvidence.get(id);
     if(load){const control=button('Names.LoadRules',()=>loadRules([id]));control.setAttribute('data-ts-focus','rules:'+id);rules.append(control);}
@@ -16,9 +52,12 @@ export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,m
     if(content.status!=='ready')rules.append(node('p',t('Names.RulesUnavailable')));
     else {
       rules.append(node('pre',content.text||t('Names.NoRuleText'),'ts-rule-text'));
-      if(content.provider){const trace=node('details',null,'ts-technical');trace.append(node('summary',t('UI.Technical')),node('p',t('Names.ProviderTrace',{provider:content.provider.provider,owner:content.provider.ownerName,source:content.provider.source,uid:content.provider.uid})));rules.append(trace);}
+      if(content.provider){
+        const providerTrace=/** @type {{ provider?: string; ownerName?: string | null; source?: string; uid?: string }} */ (content.provider);
+        const trace=node('details',null,'ts-technical');trace.append(node('summary',t('UI.Technical')),node('p',t('Names.ProviderTrace',{provider:providerTrace.provider,owner:providerTrace.ownerName,source:providerTrace.source,uid:providerTrace.uid})));rules.append(trace);
+      }
       if(content.usage)rules.append(node('h4',t('Names.UsageConfig')),node('pre',JSON.stringify(content.usage,null,2),'ts-rule-text'));
-      for(const progression of content.progressions)rules.append(node('p',t('Names.ScaleSource',{name:progression.name,uuid:progression.uuid})),node('pre',JSON.stringify(progression.scale,null,2),'ts-rule-text'));
+      for(const progression of content.progressions ?? [])rules.append(node('p',t('Names.ScaleSource',{name:progression.name,uuid:progression.uuid})),node('pre',JSON.stringify(progression.scale,null,2),'ts-rule-text'));
     }
     return rules;
   };
@@ -66,7 +105,7 @@ export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,m
     if(pair.clues.length) {
       const clues=node('ul',null,'ts-name-clues');
       for(const clue of pair.clues)clues.append(node('li',clue.kind==='diagnostic'
-        ?`${label(clue.member)}: ${t('Grouping.Review.'+clue.code)}`
+        ?`${label(clue.member ?? '')}: ${t('Grouping.Review.'+clue.code)}`
         :`${t('Names.Field.'+clue.field)}: ${format(clue.left)} ↔ ${format(clue.right)}`));
       section.append(clues);
     }
@@ -90,20 +129,34 @@ export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,m
   detail.append(pagination,node('h3',t('Names.Members')),...sections);
 }
 
+/**
+ * @param {{
+ *   preview: CatalogPreview | null;
+ *   detail: HTMLElement;
+ *   view: CatalogReadResult;
+ *   t: (key: string, data?: object) => string;
+ *   node: NodeFactory;
+ * }} options
+ */
 export function renderDecisionPreview({preview,detail,view,t,node}) {
   if(!preview?.decision)return;
   const decision=preview.decision;
   const box=node('section',null,'ts-risk ts-decision-preview');
+  /** @param {string} id */
+  const displayName = id => {
+    const entry = view.entries.get(id);
+    return (entry && 'names' in entry ? entry.names[0] : undefined) ?? id;
+  };
   box.append(node('h3',t('Names.Preview.'+decision.request.kind)),node('p',decision.reason),
     node('p',t('Names.Affected',{count:decision.members.length})),node('p',t('Names.PreviewHint')));
   for(const [index,side] of (decision.sides??[decision.members]).entries()) {
     if(decision.sides)box.append(node('h3',t('Names.Side',{number:index+1})));
-    for(const id of side)box.append(node('p',`${view.entries.get(id)?.names?.[0]??id} · ${id}`));
+    for(const id of side)box.append(node('p',`${displayName(id)} · ${id}`));
   }
   if(decision.comparison.fields.length||decision.comparison.entries.some(entry=>entry.warning)) {
     const comparison=node('details',null,'ts-technical');comparison.append(node('summary',t('Names.AllAffectedClues')));
     for(const entry of decision.comparison.entries) {
-      comparison.append(node('p',`${view.entries.get(entry.uuid)?.names?.[0]??entry.uuid} · ${entry.uuid}`));
+      comparison.append(node('p',`${displayName(entry.uuid)} · ${entry.uuid}`));
       for(const field of decision.comparison.fields)comparison.append(node('p',`${t('Names.Field.'+field)}: ${entry.fields[field]==null?t('Names.Unknown'):JSON.stringify(entry.fields[field])}`));
       if(entry.warning)comparison.append(node('p',t('Grouping.Review.'+entry.warning)));
     }

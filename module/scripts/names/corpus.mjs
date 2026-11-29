@@ -1,3 +1,4 @@
+// @ts-check
 import {catalog} from '../catalog/api.mjs';
 import {clonePlain} from '../catalog/state.mjs';
 import {effectiveActorType, isNonCharacterActor} from '../changes.mjs';
@@ -5,14 +6,42 @@ import {GROUP_FIELDS, loadGrouping} from './groups.mjs';
 import {TRANSLATION_MODULE} from './translations.mjs';
 
 /**
+ * @typedef {import('../../../types/api-v1.d.ts').CatalogMembershipLookup} CatalogMembershipLookup
+ * @typedef {import('../../../types/api-v1.d.ts').CorpusItemMetadata} CorpusItemMetadata
+ * @typedef {import('../../../types/api-v1.d.ts').CorpusItemRow} CorpusItemRow
+ * @typedef {import('../../../types/api-v1.d.ts').CorpusSnapshot} CorpusSnapshot
+ * @typedef {import('../../../types/api-v1.d.ts').LoadCorpusOptions} LoadCorpusOptions
+ * @typedef {import('../../../types/api-v1.d.ts').PackLike} PackLike
+ * @typedef {import('../../../types/api-v1.d.ts').PackMapLike} PackMapLike
+ * @typedef {import('../../../types/api-v1.d.ts').RawCorpusData} RawCorpusData
+ * @typedef {import('../../../types/api-v1.d.ts').ReadCorpusOptions} ReadCorpusOptions
+ * @typedef {import('../../../types/api-v1.d.ts').SourceErrorReport} SourceErrorReport
+ * @typedef {import('../../../types/api-v1.d.ts').TitleIndex} TitleIndex
+ * @typedef {{
+ *   world?: { id?: string | null } | null;
+ *   user?: { id?: string | null; role?: number; isGM?: boolean } | null;
+ *   i18n?: { lang?: string } | null;
+ *   modules: { get(id: string): { active?: boolean } | undefined };
+ *   packs: PackMapLike;
+ *   items?: { values(): IterableIterator<CorpusItemRow & { visible?: boolean }> } | null;
+ *   actors?: { values(): IterableIterator<{ items?: { values?: () => IterableIterator<CorpusItemRow> }; testUserPermission?: (user: any, perm: any) => boolean }> } | null;
+ * }} CorpusGameClient
+ */
+
+/**
  * @param {unknown} error
  * @param {string | null} [source]
- * @returns {import('../../../types/api-v1.d.ts').SourceErrorReport}
+ * @returns {SourceErrorReport}
  */
-export function sourceError(error, source = error?.source ?? null) {
-  return {status: 'source-error', source, detail: String(error?.cause ?? error)};
+export function sourceError(error, source = /** @type {{ source?: string } | null | undefined} */ (error)?.source ?? null) {
+  const cause = /** @type {{ cause?: unknown } | null | undefined} */ (error)?.cause;
+  return {status: 'source-error', source, detail: String(cause ?? error)};
 }
 
+/**
+ * @param {CorpusItemRow | null | undefined} row
+ * @returns {string | undefined}
+ */
 function rowActorType(row) {
   if (typeof row?.actorType === 'string' && row.actorType) return row.actorType;
   const actor = row?.actor ?? (row?.parent?.items ? row.parent : null);
@@ -23,6 +52,10 @@ const HAN = /\p{Script=Han}/u;
 const BASE_METADATA_FIELDS = ['_id', 'uuid', 'name', 'type', 'originalName'];
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
 
+/**
+ * @param {readonly string[]} fields
+ * @returns {string[][]}
+ */
 function compileFieldPaths(fields) {
   const paths = new Set(BASE_METADATA_FIELDS);
   for (let i = 0; i < fields.length; i++) paths.add(fields[i]);
@@ -37,8 +70,14 @@ function compileFieldPaths(fields) {
   return compiled;
 }
 
+/**
+ * @template T
+ * @param {T} data
+ * @returns {T}
+ */
 function cloneCorpusData(data) {
-  if (!data || typeof data !== 'object' || !(data.indexes instanceof Map) || !(data.sources instanceof Map)) {
+  if (!data || typeof data !== 'object' || !('indexes' in data) || !('sources' in data)
+    || !(data.indexes instanceof Map) || !(data.sources instanceof Map)) {
     return clonePlain(data);
   }
   const indexes = new Map();
@@ -54,6 +93,7 @@ function cloneCorpusData(data) {
   const sources = new Map();
   for (const [packId, src] of data.sources) {
     if (!src || typeof src !== 'object') { sources.set(packId, clonePlain(src)); continue; }
+    /** @type {Record<string, unknown>} */
     const copy = {};
     for (const key in src) {
       if (!Object.hasOwn(src, key)) continue;
@@ -62,23 +102,32 @@ function cloneCorpusData(data) {
     }
     sources.set(packId, copy);
   }
+  /** @type {Record<string, unknown>} */
   const out = {};
-  for (const key in data) {
-    if (!Object.hasOwn(data, key) || key === 'catalogFor') continue;
+  const record = /** @type {Record<string, unknown>} */ (data);
+  for (const key in record) {
+    if (!Object.hasOwn(record, key) || key === 'catalogFor') continue;
     if (key === 'indexes') out.indexes = indexes;
     else if (key === 'sources') out.sources = sources;
-    else out[key] = clonePlain(data[key]);
+    else out[key] = clonePlain(record[key]);
   }
-  return out;
+  return /** @type {T} */ (out);
 }
 
 // Copy only requested metadata, never retain live Documents or mutable pack
 // indexes. Each consumer receives its own copy, including nested flags.
+/**
+ * @param {CorpusItemRow} row
+ * @param {readonly string[][]} compiledPaths
+ * @returns {CorpusItemMetadata}
+ */
 function metadata(row, compiledPaths) {
+  /** @type {Record<string, any>} */
   const result = {};
   for (let i = 0; i < compiledPaths.length; i++) {
     const keys = compiledPaths[i];
     const len = keys.length;
+    /** @type {any} */
     let value = row;
     for (let j = 0; j < len; j++) {
       value = value?.[keys[j]];
@@ -97,11 +146,17 @@ function metadata(row, compiledPaths) {
   return result;
 }
 
+/**
+ * @param {PackMapLike} packs
+ * @param {readonly string[]} [fields]
+ */
 async function readPackIndexes(packs, fields = []) {
+  /** @type {Map<string, Map<string | number, CorpusItemMetadata>>} */
   const indexes = new Map();
   // Foundry Collection iterates values by default, unlike Map. Keep one
   // explicit entry snapshot for both index reads and translation sources.
   const entries = [...packs.entries()];
+  /** @type {Array<[string, PackLike]>} */
   const visible = [];
   for (let i = 0; i < entries.length; i++) {
     const [, pack] = entries[i];
@@ -114,8 +169,9 @@ async function readPackIndexes(packs, fields = []) {
     const batch = await Promise.allSettled(visible.slice(i, i + 8).map(async ([id, pack]) => {
       try {
         if (!pack.visible) throw new Error('Pack access revoked');
-        const index = await pack.getIndex({fields: requested});
+        const index = await pack.getIndex?.({fields: requested});
         if (!index || typeof index.values !== 'function') throw new TypeError('Expected a pack index');
+        /** @type {Map<string | number, CorpusItemMetadata>} */
         const packMap = new Map();
         let idx = 0;
         for (const row of index.values()) {
@@ -131,19 +187,21 @@ async function readPackIndexes(packs, fields = []) {
     if (failed) throw failed.reason;
   }
   // Translation ID recovery must use this snapshot, never a stale pack.index.
+  /** @type {Map<string, { visible: boolean; documentName: string; index: Map<string | number, CorpusItemMetadata> | undefined }>} */
   const sources = new Map();
   for (let i = 0; i < entries.length; i++) {
     const [id, pack] = entries[i];
     sources.set(id, {visible: pack.visible, documentName: pack.documentName, index: indexes.get(id)});
   }
+  /** @type {string[]} */
   const visibleIds = new Array(visible.length);
   for (let i = 0; i < visible.length; i++) visibleIds[i] = visible[i][0];
   return {indexes, sources, visibleIds, requested, compiled};
 }
 
 /**
- * @param {import('../../../types/api-v1.d.ts').ReadCorpusOptions} options
- * @returns {Promise<import('../../../types/api-v1.d.ts').RawCorpusData>}
+ * @param {ReadCorpusOptions} options
+ * @returns {Promise<RawCorpusData>}
  */
 export async function readCorpus({packs, loadTitleIndex, loadGrouping, localItems = [], fields = []}) {
   let catalogFor;
@@ -160,13 +218,17 @@ export async function readCorpus({packs, loadTitleIndex, loadGrouping, localItem
   return {indexes, sources, titleIndex, catalogFor, localItems: localOut};
 }
 
+/**
+ * @param {CorpusGameClient} game
+ * @returns {Generator<CorpusItemRow, void, undefined>}
+ */
 function* visibleLocalItems(game) {
   for (const item of game.items?.values() ?? []) {
     if (item.visible && typeof item.name === 'string' && HAN.test(item.name)) yield item;
   }
   for (const actor of game.actors?.values() ?? []) {
     if (isNonCharacterActor(actor)) continue;
-    if (actor.testUserPermission(game.user, 'OBSERVER')) {
+    if (game.user && actor.testUserPermission?.(game.user, 'OBSERVER')) {
       for (const item of actor.items?.values?.() ?? []) {
         if (typeof item.name === 'string' && HAN.test(item.name)) yield item;
       }
@@ -177,11 +239,24 @@ function* visibleLocalItems(game) {
 /** Single-client evidence cache. A late result never enters the cache; a new
  * field requirement waits behind the current read rather than starting another.
  * Failed reads are retryable, and only one revision is retained. */
+/**
+ * @param {{
+ *   key: () => unknown;
+ *   accessKey?: () => unknown;
+ *   read: (options: { fields: string[] }) => Promise<RawCorpusData>;
+ * }} config
+ * @returns {(options?: LoadCorpusOptions) => Promise<CorpusSnapshot>}
+ */
 export function createCorpusLoader({key, accessKey, read}) {
+  /** @type {Set<string>} */
   const fields = new Set();
-  let cached, running;
+  /** @type {{ token: string; data: RawCorpusData } | undefined} */
+  let cached;
+  /** @type {Promise<void> | null | undefined} */
+  let running;
   const evidenceKey = () => JSON.stringify(key());
   const accessToken = () => JSON.stringify((accessKey ?? key)());
+  /** @param {string} evidence */
   const tokenFrom = evidence => JSON.stringify([evidence, [...fields].sort()]);
   return async ({fields: requested = []} = {}) => {
     for (let i = 0; i < requested.length; i++) fields.add(requested[i]);
@@ -212,23 +287,34 @@ export function createCorpusLoader({key, accessKey, read}) {
   };
 }
 
+/** @type {WeakMap<object, (options?: LoadCorpusOptions) => Promise<CorpusSnapshot>>} */
 const loaders = new WeakMap();
+/**
+ * @param {CorpusGameClient} game
+ * @returns {PackMapLike}
+ */
 function resolveClientPacks(game) {
   try {
     const env = catalog.sourceEnvironment();
-    if (env && env.clientPacks === game?.packs && env.packs) return env.packs;
+    if (env && env.clientPacks === game?.packs && env.packs) return /** @type {PackMapLike} */ (env.packs);
   } catch {
     // Catalog runtime may be disconnected in isolated unit tests.
   }
   return game.packs;
 }
+/**
+ * @param {CorpusGameClient} game
+ * @returns {Array<[string, boolean, string]>}
+ */
 function packEntriesSummary(game) {
+  /** @type {Array<[string, boolean, string]>} */
   const out = [];
   const packs = resolveClientPacks(game);
   if (!packs) return out;
   for (const [id, pack] of packs.entries()) out.push([id, pack.visible, pack.documentName]);
   return out;
 }
+/** @param {CorpusGameClient} game */
 function accessContextKey(game) {
   const status = catalog.getStatus();
   return [
@@ -238,6 +324,10 @@ function accessContextKey(game) {
     packEntriesSummary(game)
   ];
 }
+/**
+ * @param {CorpusGameClient} game
+ * @param {readonly string[]} fields
+ */
 function packSnapshotKey(game, fields) {
   const status = catalog.getStatus();
   return JSON.stringify([
@@ -250,6 +340,7 @@ function packSnapshotKey(game, fields) {
     [...fields].sort()
   ]);
 }
+/** @param {CorpusGameClient} game */
 function titleSnapshotKey(game) {
   const status = catalog.getStatus();
   return JSON.stringify([
@@ -258,6 +349,7 @@ function titleSnapshotKey(game) {
     Boolean(game.modules.get(TRANSLATION_MODULE)?.active)
   ]);
 }
+/** @param {CorpusGameClient} game */
 function contextKey(game) {
   const status = catalog.getStatus();
   // Check access on every request/completion, even if no hook was received.
@@ -277,6 +369,10 @@ function contextKey(game) {
     localSummary
   ];
 }
+/**
+ * @param {CorpusGameClient} client
+ * @returns {Promise<TitleIndex | null>}
+ */
 async function fetchTitleIndex(client) {
   if (!client.modules.get(TRANSLATION_MODULE)?.active) return null;
   const path = 'modules/' + TRANSLATION_MODULE + '/translation/cn/titles.json';
@@ -285,14 +381,21 @@ async function fetchTitleIndex(client) {
   return response.json();
 }
 /**
- * @param {import('../../../types/api-v1.d.ts').LoadCorpusOptions} [options]
- * @returns {Promise<import('../../../types/api-v1.d.ts').CorpusSnapshot>}
+ * @param {LoadCorpusOptions} [options]
+ * @returns {Promise<CorpusSnapshot>}
  */
 export function loadCorpus(options = {}) {
-  const client = globalThis.game;
+  const rawGame = typeof game !== 'undefined' ? game : undefined;
+  if (!rawGame || typeof rawGame !== 'object' || !('modules' in rawGame) || !rawGame.modules) {
+    return Promise.reject(new Error('Foundry game is not initialized'));
+  }
+  const client = /** @type {CorpusGameClient} */ (/** @type {unknown} */ (rawGame));
   let load = loaders.get(client);
   if (!load) {
-    let cachedPacks = null, cachedTitles = null;
+    /** @type {{ key: string; visibleIds: string[]; data: Awaited<ReturnType<typeof readPackIndexes>> } | null} */
+    let cachedPacks = null;
+    /** @type {{ key: string; data: TitleIndex | null } | null} */
+    let cachedTitles = null;
     load = createCorpusLoader({
       key: () => contextKey(client),
       accessKey: () => accessContextKey(client),

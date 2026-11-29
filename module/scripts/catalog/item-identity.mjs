@@ -1,4 +1,12 @@
+// @ts-check
 /** Identity metadata, not display names or automation provider identifiers. */
+/**
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewReason} ReviewReason
+ * @typedef {import('../../../types/internal.d.ts').CatalogPreparedEnvironment} CatalogPreparedEnvironment
+ * @typedef {import('../../../types/internal.d.ts').DescribedEntry} DescribedEntry
+ * @typedef {import('../../../types/internal.d.ts').OwnerIdentity} OwnerIdentity
+ * @typedef {import('../../../types/internal.d.ts').OwnerRegistry} OwnerRegistry
+ */
 export const ITEM_TYPES = Object.freeze(['weapon', 'equipment', 'consumable', 'tool', 'loot', 'race',
   'background', 'class', 'subclass', 'spell', 'feat', 'container', 'backpack', 'facility']);
 export const DOCUMENT_TYPES = Object.freeze(['Actor', 'JournalEntry', 'JournalEntryPage', 'Macro', 'Scene',
@@ -12,7 +20,9 @@ const IDENTIFIER_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const RESERVED_IDENTIFIERS = new Set(['none', 'unknown', 'undefined', 'null', 'spell', 'item']);
 const ITEM_TYPE_SET = new Set(ITEM_TYPES);
 
+/** @param {unknown} value */
 const text = value => typeof value === 'string' ? value.trim() : '';
+/** @param {unknown} value */
 const nameKey = value => {
   const s = text(value);
   if (!s) return '';
@@ -22,20 +32,34 @@ const nameKey = value => {
   }
   return s.normalize('NFKC').toLowerCase().replace(/’/g, "'").replace(/\s+/g, ' ');
 };
+/** @param {unknown} value @returns {string | null} */
 export const validIdentifier = value => {
   const s = text(value);
   return s && IDENTIFIER_RE.test(s) && !RESERVED_IDENTIFIERS.has(s) ? s : null;
 };
+/** @param {readonly string[]} values */
 const sorted = values => values.length <= 1 ? [...values] : [...new Set(values)].sort();
-const level = value => Number.isInteger(value) && value >= 0 && value <= 20 ? value : null;
+/** @param {unknown} value @returns {number | null} */
+const level = value => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 20 ? value : null;
 const ownerKinds = new Set(['class', 'subclass', 'race', 'background']);
 const physical = new Set(['weapon', 'equipment', 'consumable', 'tool', 'loot', 'container', 'backpack']);
 const categorical = new Set(['weapon', 'equipment', 'consumable', 'tool', 'loot', 'feat', 'facility']);
+/**
+ * @template K, V
+ * @param {Map<K, V[]>} map
+ * @param {K} key
+ * @param {V} value
+ */
 function add(map, key, value) {
   let list = map.get(key);
   if (!list) { list = []; map.set(key, list); }
   list.push(value);
 }
+/**
+ * @param {readonly string[]} a
+ * @param {readonly string[]} b
+ * @returns {boolean}
+ */
 function arraysEqual(a, b) {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -43,10 +67,14 @@ function arraysEqual(a, b) {
   return true;
 }
 
+/**
+ * @param {DescribedEntry} entry
+ * @returns {OwnerIdentity | null}
+ */
 function owner(entry) {
   const {type, id, rules, system} = entry;
   if (entry.documentType !== 'Item' || !ownerKinds.has(type) || !id || !rules || entry.sourceConflict) return null;
-  const classId = type === 'subclass' ? system.classIdentifier : null;
+  const classId = type === 'subclass' ? text(system.classIdentifier) || null : null;
   if (type === 'subclass' && !validIdentifier(classId)) return null;
   return {
     key: JSON.stringify([type, id, classId]),
@@ -59,14 +87,26 @@ function owner(entry) {
 
 /** Only explicit ItemGrant relationships establish ownership. Offering an
  * ItemChoice does not make every optional feat a feature of that class. */
+/**
+ * @param {Map<string, DescribedEntry>} entries
+ * @returns {OwnerRegistry}
+ */
 export function prepareOwners(entries) {
-  const aliases = new Map(), grants = new Map(), identifiers = new Map(), byKey = new Map();
+  /** @type {Map<string, OwnerIdentity[]>} */
+  const aliases = new Map();
+  /** @type {Map<string, OwnerIdentity[]>} */
+  const grants = new Map();
+  /** @type {Map<string, OwnerIdentity[]>} */
+  const identifiers = new Map();
+  /** @type {Map<string, { type: string; identifier: string; classIdentifier: string | null }>} */
+  const byKey = new Map();
   for (const entry of entries.values()) {
     const identity = owner(entry);
     if (!identity) continue;
     byKey.set(identity.key, {type: identity.kind, identifier: identity.id, classIdentifier: identity.classIdentifier});
     add(identifiers, `${identity.rules}:${identity.kind}:${identity.id}`, identity);
     const seenAliases = new Set();
+    /** @param {unknown} raw */
     const addAliasName = raw => {
       const normalized = nameKey(raw);
       if (normalized && !seenAliases.has(normalized)) {
@@ -104,6 +144,12 @@ export function prepareOwners(entries) {
   return {aliases, grants, identifiers, byKey};
 }
 
+/**
+ * @param {DescribedEntry} entry
+ * @param {OwnerRegistry} owners
+ * @param {string} category
+ * @returns {{ warning: ReviewReason } | { context: Record<string, unknown>; warning?: undefined }}
+ */
 function featureContext(entry, owners, category) {
   const {system, rules, uuid} = entry;
   const expected = category === 'class' ? ['class', 'subclass'] : category === 'race' ? ['race']
@@ -115,16 +161,24 @@ function featureContext(entry, owners, category) {
   const requiredName = parsed ? parsed[1] : requirements;
   const suppliedLevel = system.prerequisites?.level;
   const parsedLevel = parsed ? Number(parsed[2]) : null;
+  /** @type {number | null} */
   let featureLevel = null;
   if (suppliedLevel != null) {
-    if (level(suppliedLevel) === null) return {warning: 'context-conflict'};
-    featureLevel = suppliedLevel;
+    const validSupplied = level(suppliedLevel);
+    if (validSupplied === null) return {warning: 'context-conflict'};
+    featureLevel = validSupplied;
   }
   if (parsedLevel != null) {
-    if (level(parsedLevel) === null || (featureLevel !== null && featureLevel !== parsedLevel)) return {warning: 'context-conflict'};
-    featureLevel = parsedLevel;
+    const validParsed = level(parsedLevel);
+    if (validParsed === null || (featureLevel !== null && featureLevel !== validParsed)) return {warning: 'context-conflict'};
+    featureLevel = validParsed;
   }
+  /** @type {string[][]} */
   const evidence = [];
+  /**
+   * @param {OwnerIdentity[] | undefined} identities
+   * @returns {OwnerIdentity[]}
+   */
   const matching = identities => {
     if (!identities || !identities.length) return [];
     const out = [];
@@ -153,6 +207,7 @@ function featureContext(entry, owners, category) {
   // Prerequisite identifiers can be class ownership evidence, but unrelated
   // feat prerequisites are constraints, not an owner inference.
   const items = system.prerequisites?.items;
+  /** @type {string[]} */
   let prerequisites = [];
   if (items != null) {
     if (!(Array.isArray(items) || items instanceof Set)) return {warning: 'type-context'};
@@ -174,6 +229,7 @@ function featureContext(entry, owners, category) {
       }
     }
   }
+  /** @param {string} key */
   const resolveOwner = key => {
     const cached = owners.byKey?.get(key);
     if (cached) return cached;
@@ -197,11 +253,12 @@ function featureContext(entry, owners, category) {
   // Monster-specific features need a creature identity; a generic slug such
   // as "bite" cannot establish it. Explicit provenance is handled separately.
   if (category === 'monster') return {warning: 'owner-context'};
+  /** @type {number | null} */
   let soleGrantLevel = null;
   if (grantOwners.length) {
     let conflict = false;
     for (let i = 0; i < grantOwners.length; i++) {
-      const gl = grantOwners[i].level;
+      const gl = grantOwners[i].level ?? null;
       if (gl == null) continue;
       if (featureLevel !== null) {
         if (gl === featureLevel) { soleGrantLevel = gl; break; }
@@ -214,7 +271,7 @@ function featureContext(entry, owners, category) {
     if (featureLevel !== null) {
       let hasAnyGrantLevel = false, hasMatch = false;
       for (let i = 0; i < grantOwners.length; i++) {
-        const gl = grantOwners[i].level;
+        const gl = grantOwners[i].level ?? null;
         if (gl != null) {
           hasAnyGrantLevel = true;
           if (gl === featureLevel) { hasMatch = true; break; }
@@ -243,6 +300,12 @@ function featureContext(entry, owners, category) {
 
 /** All registered dnd5e Item types use the identity policy; type-specific
  * constraints extend it rather than excluding whole known types. */
+/**
+ * @param {DescribedEntry} entry
+ * @param {OwnerRegistry} owners
+ * @param {CatalogPreparedEnvironment} environment
+ * @returns {{ warning: ReviewReason } | { context: Record<string, unknown>; warning?: undefined }}
+ */
 export function itemContext(entry, owners, environment) {
   const {type, system} = entry;
   const declared = environment.system?.documentTypes?.Item;
@@ -254,6 +317,7 @@ export function itemContext(entry, owners, environment) {
     || (data?.baseItem != null && typeof data.baseItem !== 'string')) return {warning: 'type-context'};
   const category = text(data?.value), subtype = text(data?.subtype), baseItem = text(data?.baseItem);
   if (categorical.has(type) && !category) return {warning: 'type-context'};
+  /** @type {Record<string, unknown>} */
   const context = {category, subtype, baseItem};
   if (type === 'subclass') {
     if (!validIdentifier(system.classIdentifier)) return {warning: 'owner-context'};
@@ -261,14 +325,14 @@ export function itemContext(entry, owners, environment) {
   }
   if (type === 'feat') {
     const feature = featureContext(entry, owners, category);
-    if (feature.warning) return feature;
+    if (feature.warning !== undefined) return feature;
     Object.assign(context, feature.context);
   }
   if (physical.has(type)) {
     if ((system.rarity != null && typeof system.rarity !== 'string')
-      || (system.magicalBonus != null && (!Number.isFinite(system.magicalBonus) || system.magicalBonus < 0))) return {warning: 'type-context'};
+      || (system.magicalBonus != null && (typeof system.magicalBonus !== 'number' || !Number.isFinite(system.magicalBonus) || system.magicalBonus < 0))) return {warning: 'type-context'};
     context.rarity = text(system.rarity);
-    context.magicalBonus = Number.isFinite(system.magicalBonus) ? system.magicalBonus : null;
+    context.magicalBonus = typeof system.magicalBonus === 'number' && Number.isFinite(system.magicalBonus) ? system.magicalBonus : null;
   }
   return {context};
 }

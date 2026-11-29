@@ -1,15 +1,35 @@
+// @ts-check
 /** Bibliographic identities, not per-item corrections or a whitelist of dirty
  * source strings. Runtime declarations can extend this small offline baseline.
  * `rules` is a rules generation, `year` is the publication year (notably MM).
  * Shared family names deliberately do NOT identify an edition.
  */
+/**
+ * @typedef {import('../../types/api-v1.d.ts').PublicationInput} PublicationInput
+ * @typedef {[id: string, label: string, year: number, rules: string, extra?: string[], codes?: string[]]} CoreEditionTuple
+ */
+/**
+ * @param {string} family
+ * @param {string} title
+ * @param {readonly string[]} aliases
+ * @param {readonly CoreEditionTuple[]} editions
+ * @returns {PublicationInput[]}
+ */
 const core = (family, title, aliases, editions) => editions.map(([id, label, year, rules, extra, codes]) => ({
   id, family, familyLabel: family.toUpperCase(), label, title: `${title} (${year})`, year, rules,
   strictRules: true, aliases: extra, familyAliases: [family, title, ...aliases], externalCodes: codes
 }));
+/**
+ * @param {string} id
+ * @param {string} label
+ * @param {string} title
+ * @param {readonly string[]} [aliases]
+ * @param {Partial<PublicationInput>} [extra]
+ * @returns {PublicationInput}
+ */
 const book = (id, label, title, aliases = [], extra = {}) => ({ id, label, title, aliases, ...extra });
 
-/** @type {readonly import('../types/api-v1.d.ts').PublicationInput[]} */
+/** @type {readonly PublicationInput[]} */
 export const PUBLICATIONS = Object.freeze([
   ...core("phb", "Player's Handbook", ["Players Handbook", "玩家手册"], [
     ["phb14", "PHB'14", 2014, "2014", ["PHB 2014", "PHB14"], ["PHB"]],
@@ -56,7 +76,7 @@ export const PUBLICATIONS = Object.freeze([
   book("abh", "ABH", "Astarion's Book of Hungers"),
   book("nf", "NF", "Netheril's Fall"),
   book("wthc", "WtHC", "Welcome to the Hellfire Club", ["WttHC"]),
-  ...[
+  .../** @type {Array<[string, string, string, string[]?]>} */ ([
     ["cos", "CoS", "Curse of Strahd"], ["toa", "ToA", "Tomb of Annihilation"],
     ["wdh", "WDH", "Waterdeep: Dragon Heist"], ["wdmm", "WDMM", "Waterdeep: Dungeon of the Mad Mage"],
     ["bgdia", "BGDIA", "Baldur's Gate: Descent into Avernus"],
@@ -72,7 +92,7 @@ export const PUBLICATIONS = Object.freeze([
     ["pabtso", "PaBTSO", "Phandelver and Below: The Shattered Obelisk", ["PBTSO", "Phandelver & Below: The Shattered Obelisk"]],
     ["hftt", "HftT", "Hunt for the Thessalhydra"], ["lr", "LR", "Locathah Rising"],
     ["ttp", "TTP", "The Tortle Package"], ["oga", "OGA", "One Grung Above"]
-  ].map(([id, label, title, aliases]) => book(id, label, title, aliases, { category: "adventure" })),
+  ]).map(([id, label, title, aliases]) => book(id, label, title, aliases, { category: "adventure" })),
   book("tcsr", "TCSR", "Tal'Dorei Campaign Setting Reborn", [], { category: "third-party" }),
   book("tir", "TIR", "The Illrigger Revised", [], { category: "third-party" }),
   book("tpc24", "TPC'24", "The Pugilist Class (2024)", ["TPC 2024", "TPC24"], { family: "tpc", familyLabel: "TPC", familyAliases: ["TPC", "The Pugilist Class"], rules: "2024", strictRules: true, category: "third-party" }),

@@ -1,3 +1,4 @@
+// @ts-check
 import {createRefreshQueue} from './names/refresh.mjs';
 import {createPlutoniumCnProvider} from './providers/plutonium-cn.mjs';
 import {createPublisher} from './catalog/publisher.mjs';
@@ -6,10 +7,73 @@ import {encodeReview} from './catalog/state.mjs';
 import {GROUP_INDEX_FIELDS, canonicalUuid} from './catalog/identity.mjs';
 import {classifyChange, isLocalDocumentChange, isEmbeddedActorItem, isTokenDocument, isNonCharacterActor, INDEXED_DOCUMENT_TYPES} from './changes.mjs';
 
+/**
+ * @typedef {import('../../types/api-v1.d.ts').CatalogStatus} CatalogStatus
+ * @typedef {import('../../types/api-v1.d.ts').CatalogStatusState} CatalogStatusState
+ * @typedef {import('../../types/api-v1.d.ts').ChangeDomain} ChangeDomain
+ * @typedef {import('../../types/api-v1.d.ts').LookupCollection<import('../../types/api-v1.d.ts').VirtualPackLike>} VirtualPackCollection
+ * @typedef {import('../../types/api-v1.d.ts').PackProviderInput} PackProviderInput
+ * @typedef {import('../../types/api-v1.d.ts').PublicationInput} PublicationInput
+ * @typedef {import('../../types/api-v1.d.ts').ReviewState} ReviewState
+ * @typedef {import('../../types/api-v1.d.ts').VirtualPackLike} VirtualPackLike
+ * @typedef {import('../../types/foundry.d.ts').ParserGlobal} ParserGlobal
+ * @typedef {import('../../types/foundry.d.ts').PersistedReviewSetting} PersistedReviewSetting
+ * @typedef {import('../../types/foundry.d.ts').PlutoniumDataLoader} PlutoniumDataLoader
+ * @typedef {import('../../types/foundry.d.ts').PlutoniumDataUtil} PlutoniumDataUtil
+ * @typedef {import('../../types/foundry.d.ts').PlutoniumUrlUtil} PlutoniumUrlUtil
+ * @typedef {import('../../types/foundry.d.ts').QuickInsertGlobal} QuickInsertGlobal
+ * @typedef {import('../../types/foundry.d.ts').QuickInsertSearchResult} QuickInsertSearchResult
+ * @typedef {import('../../types/foundry.d.ts').TruesightChangedPayload} TruesightChangedPayload
+ * @typedef {import('../../types/internal.d.ts').CatalogIndexPack} CatalogIndexPack
+ * @typedef {import('../../types/internal.d.ts').CatalogInputEnvironment} CatalogInputEnvironment
+ * @typedef {{
+ *   ready?: boolean;
+ *   world?: { id?: string | null; title?: string; flags?: Record<string, any> } | null;
+ *   system: { id: string; title?: string; documentTypes?: Record<string, Record<string, unknown> | string[] | undefined>; flags?: Record<string, any> };
+ *   user?: { id?: string | null; isGM?: boolean; can?: (permission: 'SETTINGS_MODIFY') => boolean } | null;
+ *   users?: { activeGM?: { id?: string | null } | null; get?: (id: string) => { isGM?: boolean } | undefined } | null;
+ *   socket?: import('./catalog/publisher.mjs').PublisherSocket | null;
+ *   i18n?: { lang: string; localize: (key: string) => string } | null;
+ *   modules: {
+ *     get: (id: string) => { active?: boolean } | undefined;
+ *     values: () => IterableIterator<{ active?: boolean; title?: string; flags?: Record<string, any> }>;
+ *   };
+ *   packs?: {
+ *     get?: (id: string) => (CatalogIndexPack & { visible?: boolean }) | undefined;
+ *     entries?: () => IterableIterator<[string, CatalogIndexPack]>;
+ *     values?: () => IterableIterator<CatalogIndexPack>;
+ *   } | null;
+ *   collections?: { get: (type: string) => { get: (id: string) => { visible?: boolean } | undefined } | undefined } | null;
+ *   items?: { get: (id: string) => { visible?: boolean } | undefined } | null;
+ *   actors?: { get: (id: string) => { visible?: boolean; testUserPermission?: (user: any, permission: 'OBSERVER') => boolean } | undefined } | null;
+ *   settings: Pick<foundry.helpers.ClientSettings, 'register' | 'get' | 'set'>;
+ * }} RuntimeGame
+ * @typedef {{
+ *   on: <K extends Hooks.HookName>(hook: K, fn: Hooks.Function<K>) => unknown;
+ *   off: <K extends Hooks.HookName>(hook: K, fn: any) => void;
+ *   callAll: <K extends Hooks.HookName>(hook: K, ...args: Hooks.HookParameters<K>) => unknown;
+ * }} RuntimeHooks
+ * @typedef {Partial<typeof CONFIG> & { DND5E?: { sourceBooks?: Record<string, string> } }} RuntimeConfig
+ * @typedef {{
+ *   game: RuntimeGame;
+ *   hooks: RuntimeHooks;
+ *   config: RuntimeConfig;
+ *   quickInsert?: () => QuickInsertGlobal | undefined;
+ *   parser?: () => ParserGlobal | undefined;
+ *   publisher?: ReturnType<typeof createPublisher>;
+ *   reportError?: (code: string, error: unknown) => void;
+ *   providerCapabilities?: () => { loader?: PlutoniumDataLoader; data?: PlutoniumDataUtil; urls?: PlutoniumUrlUtil };
+ * }} CreateRuntimeOptions
+ */
+
 export const MODULE_ID = 'truesight';
 export const CHANGED = 'truesightChanged';
 export const ITEM_FIELDS = [...GROUP_INDEX_FIELDS, 'system.identifier', 'system.source', 'system.level', 'system.school'];
 
+/**
+ * @param {{ package?: string | null; uuid?: string | null } | null | undefined} item
+ * @returns {string | undefined}
+ */
 function compendiumPackId(item) {
   if (item?.package) return item.package;
   const uuid = item?.uuid;
@@ -22,6 +86,12 @@ function compendiumPackId(item) {
 
 /** QI defines index scope; Foundry permissions are checked again before any
  * persisted relation is materialized. Never load documents to resolve access. */
+/**
+ * @param {{ package?: string | null; uuid?: string | null } | null | undefined} item
+ * @param {Pick<RuntimeGame, 'packs' | 'items' | 'actors' | 'collections' | 'user'>} game
+ * @param {RuntimeGame['packs']} [packs]
+ * @returns {boolean}
+ */
 export function permitted(item, game, packs = game?.packs) {
   const uuid = item?.uuid ?? '';
   const packId = compendiumPackId(item);
@@ -35,7 +105,7 @@ export function permitted(item, game, packs = game?.packs) {
     if (type === 'Item') return game.items?.get(docId)?.visible === true;
     if (type === 'Actor') {
       const actor = game.actors?.get(docId);
-      return dot2 >= 0 ? actor?.testUserPermission(game.user, 'OBSERVER') === true : actor?.visible === true;
+      return dot2 >= 0 ? (Boolean(game.user) && actor?.testUserPermission?.(game.user, 'OBSERVER') === true) : actor?.visible === true;
     }
     const collection = game.collections?.get(type);
     if (collection) return collection.get(docId)?.visible === true;
@@ -45,21 +115,37 @@ export function permitted(item, game, packs = game?.packs) {
   return uuid.startsWith('@');
 }
 
+/** @param {CreateRuntimeOptions} options */
 export function createRuntime({game, hooks, config, quickInsert = () => globalThis.QuickInsert, parser = () => globalThis.Parser, publisher: injectedPublisher, reportError, providerCapabilities = () => ({loader:globalThis.DataLoader,data:globalThis.DataUtil,urls:globalThis.UrlUtil})}) {
   const key = 'review';
-  let service, publisherStatus, started = false, resetPromise, attemptedReset, reportedInvalid;
+  /** @type {CatalogService} */
+  let service;
+  /** @type {string | undefined} */
+  let publisherStatus;
+  let started = false;
+  /** @type {Promise<void> | null | undefined} */
+  let resetPromise;
+  /** @type {string | undefined} */
+  let attemptedReset;
+  /** @type {string | undefined} */
+  let reportedInvalid;
+  /**
+   * @param {string} code
+   * @param {unknown} error
+   */
   const report = reportError ?? ((code, error) => {
     console.error('Truesight | ' + code, error);
-    globalThis.ui?.notifications?.error(game.i18n.localize('TRUESIGHT.Error.' + code), {permanent: true});
+    const activeUi = typeof ui !== 'undefined' ? ui : undefined;
+    activeUi?.notifications?.error(game.i18n?.localize('TRUESIGHT.Error.' + code) ?? ('TRUESIGHT.Error.' + code), {permanent: true});
   });
   const maintainReviewCache = () => {
     if (!started || service?.disposed) return;
-    if (!['invalid-review','review-conflict'].includes(service?.failure?.code)) {attemptedReset=reportedInvalid=undefined;return;}
+    if (!service?.failure || !['invalid-review','review-conflict'].includes(service.failure.code)) {attemptedReset=reportedInvalid=undefined;return;}
     const token=service.rejectedReview;
     if (reportedInvalid!==token) {reportedInvalid=token;report(service.failure.code,service.failure);}
     if (resetPromise || attemptedReset===token || !service.publication().canPublish) return;
     attemptedReset=token;
-    resetPromise=Promise.resolve().then(()=>service.discardInvalidReview()).catch(error=>report('cache-reset-failed',error)).finally(()=>{
+    resetPromise=Promise.resolve().then(()=>service.discardInvalidReview()).then(()=>undefined).catch(error=>report('cache-reset-failed',error)).finally(()=>{
       resetPromise=null;
       if (service.rejectedReview!==token) maintainReviewCache();
     });
@@ -73,10 +159,11 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
   const providerQueue=createRefreshQueue({
     invalidate:()=>{external.invalidate();service.invalidate('provider-loading',['identity','names']);},
     build:async isCurrent=>{
-      if(service.disposed||!quickInsert()?.hasIndex)return;
+      const qi = quickInsert();
+      if(service.disposed||!qi?.hasIndex||typeof qi.search!=='function')return;
       // Never pass records outside this client's visible index to a provider.
       const packs = resolvePacks();
-      const rows = quickInsert().search('', () => true, Number.MAX_SAFE_INTEGER);
+      const rows = qi.search('', () => true, Number.MAX_SAFE_INTEGER);
       const visibleItems = [];
       for (let i = 0; i < rows.length; i++) {
         const item = rows[i].item;
@@ -90,13 +177,25 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     if(service?.disposed||!quickInsert()?.hasIndex||(!game.modules.get('plutonium-cn')?.active&&!external.records.size))return Promise.resolve();
     return providerQueue.request();
   };
+  /** @type {Map<string, readonly PublicationInput[]>} */
   const providers = new Map();
+  /** @type {Map<string, PackProviderInput>} */
   const packProviders = new Map();
+  /**
+   * @param {unknown} key
+   * @param {any} pack
+   * @returns {string | null}
+   */
   const resolvePackCollectionId = (key, pack) => {
     if (typeof key === 'string' && key) return key;
     if (typeof pack?.collection === 'string' && pack.collection) return pack.collection;
     return null;
   };
+  /**
+   * @param {Map<string, VirtualPackLike>} extra
+   * @param {RuntimeGame['packs']} primary
+   * @param {any} source
+   */
   const addProviderEntries = (extra, primary, source) => {
     if (!source || typeof source !== 'object') return;
     if (typeof source.entries === 'function') {
@@ -135,9 +234,11 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       }
     }
   };
+  /** @returns {RuntimeGame['packs']} */
   const resolvePacks = () => {
     const primary = game.packs;
     if (packProviders.size === 0) return primary;
+    /** @type {Map<string, VirtualPackLike>} */
     const extra = new Map();
     for (const provider of packProviders.values()) {
       try {
@@ -148,8 +249,9 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       }
     }
     if (extra.size === 0) return primary;
+    /** @type {{ get: (id: string) => CatalogIndexPack | undefined; has: (id: string) => boolean; entries: () => IterableIterator<[string, CatalogIndexPack]>; values: () => IterableIterator<CatalogIndexPack>; [Symbol.iterator]: () => IterableIterator<CatalogIndexPack> }} */
     const composite = {
-      get: id => primary?.get?.(id) ?? extra.get(id),
+      get: id => primary?.get?.(id) ?? /** @type {CatalogIndexPack | undefined} */ (extra.get(id)),
       has: id => primary?.get?.(id) !== undefined || extra.has(id),
       *entries() {
         const seen = new Set();
@@ -167,29 +269,39 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
           }
         }
         for (const [id, pack] of extra.entries()) {
-          if (!seen.has(id)) yield [id, pack];
+          if (!seen.has(id)) yield [id, /** @type {CatalogIndexPack} */ (pack)];
         }
       },
       *values() {
-        for (const [, pack] of this.entries()) yield pack;
+        for (const [, pack] of composite.entries()) yield pack;
       },
       [Symbol.iterator]() {
-        return this.values();
+        return composite.values();
       }
     };
     return composite;
   };
-  let indexing = false, failure = null;
+  let indexing = false;
+  /** @type {string | null} */
+  let failure = null;
+  /** @type {Array<[string, unknown]>} */
   const subscriptions = [];
+  /** @param {string} type */
+  const docConfig = type => /** @type {{ compendiumIndexFields?: string[] } | undefined} */ (/** @type {Record<string, unknown>} */ (config)[type]);
   const documentTypes = [...new Set([
     ...INDEXED_DOCUMENT_TYPES,
-    ...Object.keys(game.system.documentTypes ?? {}).filter(type => Array.isArray(config[type]?.compendiumIndexFields))
+    ...Object.keys(game.system.documentTypes ?? {}).filter(type => Array.isArray(docConfig(type)?.compendiumIndexFields))
   ])];
   const indexedTypes = new Set(documentTypes);
   const embeddedIndexingEnabled = () => {
     try { return Boolean(game.settings?.get?.('quick-insert', 'embeddedIndexing')); }
     catch { return false; }
   };
+  /**
+   * @param {string} event
+   * @param {any} document
+   * @returns {string | null}
+   */
   const documentUuid = (event, document) => {
     const type = event.replace(/^(?:create|update|delete)/, '');
     if (typeof document?.uuid === 'string' && document.uuid.trim()) {
@@ -200,16 +312,38 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     return null;
   };
   game.settings.register(MODULE_ID, key, {scope: 'world', config: false, type: Object, default: null,
-    onChange: value => service?.receive(value, value?.operation ?? 'review')});
-  for (const [type, fields] of documentTypes.map(type => [type, type==='Item'?ITEM_FIELDS:['system.source', '_stats.compendiumSource']])) {
-    if (!config[type]?.compendiumIndexFields) continue;
-    for (const field of fields) if (!config[type].compendiumIndexFields.includes(field)) config[type].compendiumIndexFields.push(field);
+    onChange: (/** @type {PersistedReviewSetting | null} */ value) => service?.receive(value, value?.operation ?? 'review')});
+  for (const type of documentTypes) {
+    const fields = type === 'Item' ? ITEM_FIELDS : ['system.source', '_stats.compendiumSource'];
+    const entryConfig = docConfig(type);
+    if (!entryConfig?.compendiumIndexFields) continue;
+    for (const field of fields) if (!entryConfig.compendiumIndexFields.includes(field)) entryConfig.compendiumIndexFields.push(field);
   }
-  let indexed, visible, indexRevision = -1, indexIdentity, dirtyUuids = null, lastDirty = null;
-  let rowPackIds = null, uniquePackIds = null, nonPackIndices = null, packVis = null, nonPackVis = null;
+  /** @type {QuickInsertSearchResult[] | null | undefined} */
+  let indexed;
+  /** @type {QuickInsertSearchResult[] | null | undefined} */
+  let visible;
+  let indexRevision = -1;
+  /** @type {unknown} */
+  let indexIdentity;
+  /** @type {Set<string> | null} */
+  let dirtyUuids = null;
+  /** @type {Set<string> | null} */
+  let lastDirty = null;
+  /** @type {Array<string | undefined> | null} */
+  let rowPackIds = null;
+  /** @type {string[] | null} */
+  let uniquePackIds = null;
+  /** @type {number[] | null} */
+  let nonPackIndices = null;
+  /** @type {Map<string, boolean> | null} */
+  let packVis = null;
+  /** @type {boolean[] | null} */
+  let nonPackVis = null;
+  /** @returns {{ status: CatalogStatusState; reason?: string }} */
   const indexStatus = () => {
     if (!game.modules.get('quick-insert')?.active) return {status: 'unavailable', reason: 'quick-insert-inactive'};
-    if (!game.user.isGM && game.settings.get('quick-insert', 'gmOnly')) return {status: 'unavailable', reason: 'quick-insert-gm-only'};
+    if (!game.user?.isGM && game.settings.get('quick-insert', 'gmOnly')) return {status: 'unavailable', reason: 'quick-insert-gm-only'};
     if (failure) return {status: 'failed', reason: failure};
     const qi = quickInsert();
     if (!game.ready || indexing || !qi?.hasIndex) return {status: 'not-ready', reason: 'index-loading'};
@@ -223,7 +357,9 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     index: ({fresh = false} = {}) => {
       const status = indexStatus();
       if (status.status !== 'ready') throw new Error(status.reason);
-      const qi = quickInsert(), identity = qi.searchLib?.index ?? qi;
+      const qi = quickInsert();
+      if (!qi || typeof qi.search !== 'function') throw new Error('unsupported-quick-insert');
+      const identity = qi.searchLib?.index ?? qi;
       if (fresh || !indexed || indexRevision !== service.revisions.index || indexIdentity !== identity) {
         if (fresh || !indexed || indexIdentity !== identity) dirtyUuids = null;
         indexed = qi.search('', () => true, Number.MAX_SAFE_INTEGER);
@@ -251,46 +387,54 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       // A cached index never substitutes for current permission checks. Verify
       // current visibility of every referenced pack and non-pack record first.
       const packs = resolvePacks();
-      if (visible !== null) {
+      const packIds = /** @type {string[]} */ (uniquePackIds);
+      const nonPacks = /** @type {number[]} */ (nonPackIndices);
+      const packVisMap = /** @type {Map<string, boolean>} */ (packVis);
+      const nonPackVisArr = /** @type {boolean[]} */ (nonPackVis);
+      const rowPacks = /** @type {Array<string | undefined>} */ (rowPackIds);
+      if (visible !== null && visible !== undefined) {
         let unchanged = true;
-        for (let i = 0; i < uniquePackIds.length; i++) {
-          const packId = uniquePackIds[i];
-          if ((packs?.get?.(packId)?.visible === true) !== packVis.get(packId)) { unchanged = false; break; }
+        for (let i = 0; i < packIds.length; i++) {
+          const packId = packIds[i];
+          if ((packs?.get?.(packId)?.visible === true) !== packVisMap.get(packId)) { unchanged = false; break; }
         }
         if (unchanged) {
-          for (let i = 0; i < nonPackIndices.length; i++) {
-            if (permitted(indexed[nonPackIndices[i]].item, game, packs) !== nonPackVis[i]) { unchanged = false; break; }
+          for (let i = 0; i < nonPacks.length; i++) {
+            if (permitted(indexed[nonPacks[i]].item, game, packs) !== nonPackVisArr[i]) { unchanged = false; break; }
           }
         }
         if (unchanged) {
-          return {status: 'ready', results: visible, revision: visible, dirty: lastDirty, full: lastDirty === null};
+          return {status: 'ready', results: /** @type {import('../../types/internal.d.ts').CatalogSearchResult[]} */ (/** @type {unknown} */ (visible)), revision: visible, dirty: lastDirty, full: lastDirty === null};
         }
       }
-      for (let i = 0; i < uniquePackIds.length; i++) {
-        const packId = uniquePackIds[i];
-        packVis.set(packId, packs?.get?.(packId)?.visible === true);
+      for (let i = 0; i < packIds.length; i++) {
+        const packId = packIds[i];
+        packVisMap.set(packId, packs?.get?.(packId)?.visible === true);
       }
-      const nonPackAllow = nonPackIndices.length ? new Uint8Array(indexed.length) : null;
-      nonPackVis = new Array(nonPackIndices.length);
-      for (let i = 0; i < nonPackIndices.length; i++) {
-        const idx = nonPackIndices[i];
+      const nonPackAllow = nonPacks.length ? new Uint8Array(indexed.length) : null;
+      nonPackVis = new Array(nonPacks.length);
+      for (let i = 0; i < nonPacks.length; i++) {
+        const idx = nonPacks[i];
         const allow = permitted(indexed[idx].item, game, packs);
         nonPackVis[i] = allow;
-        if (allow) nonPackAllow[idx] = 1;
+        if (allow && nonPackAllow) nonPackAllow[idx] = 1;
       }
+      /** @type {QuickInsertSearchResult[]} */
       const next = [];
       for (let i = 0; i < indexed.length; i++) {
-        const packId = rowPackIds[i];
-        if (packId ? packVis.get(packId) : nonPackAllow[i]) next.push(indexed[i]);
+        const packId = rowPacks[i];
+        if (packId ? packVisMap.get(packId) : nonPackAllow?.[i]) next.push(indexed[i]);
       }
       if (!visible || visible.length !== next.length || visible.some((row, i) => row !== next[i])) visible = next;
-      return {status: 'ready', results: visible, revision: visible, dirty: lastDirty, full: lastDirty === null};
+      return {status: 'ready', results: /** @type {import('../../types/internal.d.ts').CatalogSearchResult[]} */ (/** @type {unknown} */ (visible)), revision: visible, dirty: lastDirty, full: lastDirty === null};
     },
     environment: () => {
-      const env = {packs: resolvePacks(), collections: game.collections, items: game.items, actors: game.actors, modules: game.modules, system: game.system, world: game.world,
-        externalIdentities: external.records, lang: game.i18n.lang, localize: name => game.i18n.localize(name), sourceBooks: config.DND5E?.sourceBooks,
+      const p = parser();
+      /** @type {CatalogInputEnvironment} */
+      const env = {packs: /** @type {CatalogInputEnvironment['packs']} */ (resolvePacks()), collections: game.collections, items: game.items, actors: game.actors, modules: game.modules, system: game.system, world: game.world,
+        externalIdentities: external.records, lang: game.i18n?.lang ?? 'en', localize: name => game.i18n?.localize(name) ?? name, sourceBooks: config.DND5E?.sourceBooks,
         publications: game.system.id === 'dnd5e' ? undefined : [], publicationProviders: providers,
-        externalPublications: {titles: parser()?.SOURCE_JSON_TO_FULL, abbreviations: parser()?.SOURCE_JSON_TO_ABV, dates: parser()?.SOURCE_JSON_TO_DATE}};
+        externalPublications: {titles: p?.SOURCE_JSON_TO_FULL, abbreviations: p?.SOURCE_JSON_TO_ABV, dates: p?.SOURCE_JSON_TO_DATE}};
       Object.defineProperty(env, 'clientPacks', {value: game.packs, enumerable: false, configurable: true});
       return env;
     },
@@ -304,9 +448,10 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
           throw new CatalogError('preview-stale');
         }
         const status = publisher.status();
-        if (!status.canPublish) throw new CatalogError(status.publishReason);
-        const next = {...state, publisherId: game.user.id, publishedAt: Date.now(), operation: reason};
-        await game.settings.set(MODULE_ID, key, encodeReview(next));
+        if (!status.canPublish) throw new CatalogError(status.publishReason ?? 'review-forbidden');
+        /** @type {ReviewState} */
+        const next = {...state, publisherId: game.user?.id ?? undefined, publishedAt: Date.now(), operation: reason};
+        await game.settings.set(MODULE_ID, key, encodeReview(/** @type {ReviewState} */ (next)));
         return next;
       } finally { publisher.end(); }
     },
@@ -314,20 +459,32 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       hooks.callAll(CHANGED, status);
       maintainReviewCache();
       if (status.reason==='review-reset') {
-        globalThis.ui?.notifications?.warn(game.i18n.localize('TRUESIGHT.UI.CacheCleared'), {permanent: true});
-        if (started && indexStatus().status==='not-ready' && !indexing) void service.start();
+        const activeUi = typeof ui !== 'undefined' ? ui : undefined;
+        activeUi?.notifications?.warn(game.i18n?.localize('TRUESIGHT.UI.CacheCleared') ?? 'TRUESIGHT.UI.CacheCleared', {permanent: true});
+        if (started && indexStatus().status==='not-ready' && !indexing) void service.start?.();
       }
     }
   });
+  /** @param {string} id */
+  const unregisterPublications = id => {
+    const removed = providers.delete(id);
+    if (removed) service.invalidate('sources', ['sources']);
+    return removed;
+  };
   service.registerPublications = (id, records) => {
     if (typeof id !== 'string' || !id.trim() || !Array.isArray(records)) throw new TypeError('Expected a publication provider id and records');
     const registered = structuredClone(records);
     providers.set(id, registered); service.invalidate('sources', ['sources']);
-    return () => providers.get(id) === registered && service.unregisterPublications(id);
+    return () => providers.get(id) === registered && unregisterPublications(id);
   };
-  service.unregisterPublications = id => {
-    const removed = providers.delete(id);
-    if (removed) service.invalidate('sources', ['sources']);
+  service.unregisterPublications = unregisterPublications;
+  /** @param {string} id */
+  const unregisterPackProvider = id => {
+    const removed = packProviders.delete(id);
+    if (removed) {
+      dirtyUuids = null;
+      service.invalidate('pack-provider', ['identity', 'names', 'access', 'sources'], {packs: true, index: true, incremental: false, defer: false});
+    }
     return removed;
   };
   service.registerPackProvider = (id, provider) => {
@@ -337,17 +494,19 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     packProviders.set(id, provider);
     dirtyUuids = null;
     service.invalidate('pack-provider', ['identity', 'names', 'access', 'sources'], {packs: true, index: true, incremental: false, defer: false});
-    return () => packProviders.get(id) === provider && service.unregisterPackProvider(id);
+    return () => packProviders.get(id) === provider && unregisterPackProvider(id);
   };
-  service.unregisterPackProvider = id => {
-    const removed = packProviders.delete(id);
-    if (removed) {
-      dirtyUuids = null;
-      service.invalidate('pack-provider', ['identity', 'names', 'access', 'sources'], {packs: true, index: true, incremental: false, defer: false});
-    }
-    return removed;
-  };
-  const on = (name, callback) => subscriptions.push([name, hooks.on(name, callback)]);
+  service.unregisterPackProvider = unregisterPackProvider;
+  /**
+   * @param {string} name
+   * @param {(...args: any[]) => void} callback
+   */
+  const on = (name, callback) => subscriptions.push([name, hooks.on(/** @type {Hooks.HookName} */ (name), callback)]);
+  /**
+   * @param {string} reason
+   * @param {readonly ChangeDomain[] | undefined} changes
+   * @param {{ index?: boolean; uuid?: string | null; full?: boolean; packs?: boolean; affectsNames?: boolean }} [options]
+   */
   const invalidate = (reason, changes, options = {}) => {
     if (options.index !== false && (!changes || changes.some(d => ['identity', 'names', 'access', 'display'].includes(d)))) {
       if (typeof options.uuid === 'string' && !options.full && dirtyUuids !== null && dirtyUuids.size < 100) {
@@ -373,7 +532,7 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     on(event, (document, delta) => {
       if (isTokenDocument(document)) return;
       const embeddedIndexing = embeddedIndexingEnabled();
-      const changes = classifyChange(event, document, delta, {userId: game.user?.id, embeddedIndexing, indexedTypes});
+      const changes = classifyChange(event, document, delta, {userId: game.user?.id ?? undefined, embeddedIndexing, indexedTypes});
       if (!changes.length) return;
       const local = isLocalDocumentChange(event, document, {indexedTypes});
       const embeddedActorItem = isEmbeddedActorItem(event, document) && !embeddedIndexing;
@@ -404,15 +563,16 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     // Yield past other ready callbacks before requesting its public index API.
     await new Promise(resolve => setTimeout(resolve, 0));
     if (service.disposed) return;
-    if (quickInsert()?.hasIndex) { service.invalidate('ready'); return; }
+    const qi = quickInsert();
+    if (qi?.hasIndex) { service.invalidate('ready'); return; }
     if (indexing) return;
     indexing = true;
     try {
-      if (typeof quickInsert()?.forceIndex !== 'function') throw Error('unsupported-quick-insert');
-      await quickInsert().forceIndex();
+      if (typeof qi?.forceIndex !== 'function') throw Error('unsupported-quick-insert');
+      await qi.forceIndex();
       // QI may return while another build runs. Its completion hook owns ready.
     } catch (error) { indexing = false; failure = String(error); service.invalidate('index-failed'); }
   };
-  service.destroy = () => { providerQueue.stop(); external.stop(); publisher.destroy(); service.dispose(); packProviders.clear(); indexed = visible = rowPackIds = uniquePackIds = nonPackIndices = packVis = nonPackVis = null; for (const [name, id] of subscriptions) hooks.off(name, id); };
+  service.destroy = () => { providerQueue.stop(); external.stop(); publisher.destroy(); service.dispose(); packProviders.clear(); indexed = visible = rowPackIds = uniquePackIds = nonPackIndices = packVis = nonPackVis = null; for (const [name, id] of subscriptions) hooks.off(/** @type {Hooks.HookName} */ (name), id); };
   return service;
 }

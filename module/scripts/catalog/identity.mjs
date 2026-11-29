@@ -1,8 +1,27 @@
+// @ts-check
 import { identifySource, prepareSourceEnvironment, extractPackId, extractPackIdFromUuid, getPackSourceMeta } from "./source-resolution.mjs";
 import {IDENTITY_FIELDS, DOCUMENT_TYPES, validIdentifier, prepareOwners, itemContext} from "./item-identity.mjs";
 import {fingerprintHash, fingerprintsMatch} from "./fingerprint.mjs";
 
 import {decisionCurrent} from './name-review.mjs';
+
+/**
+ * @typedef {import('../../../types/api-v1.d.ts').CanonicalUuidInput} CanonicalUuidInput
+ * @typedef {import('../../../types/api-v1.d.ts').CatalogMemberStatus} CatalogMemberStatus
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewDecision} ReviewDecision
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewGroup} ReviewGroup
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewReason} ReviewReason
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewRecord} ReviewRecord
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewSnapshot} ReviewSnapshot
+ * @typedef {import('../../../types/api-v1.d.ts').RulesEdition} RulesEdition
+ * @typedef {import('../../../types/internal.d.ts').CatalogInputEnvironment} CatalogInputEnvironment
+ * @typedef {import('../../../types/internal.d.ts').CatalogPreparedEnvironment} CatalogPreparedEnvironment
+ * @typedef {import('../../../types/internal.d.ts').CatalogSearchItem} CatalogSearchItem
+ * @typedef {import('../../../types/internal.d.ts').CatalogSearchResult} CatalogSearchResult
+ * @typedef {import('../../../types/internal.d.ts').DescribedEntry} DescribedEntry
+ * @typedef {import('../../../types/internal.d.ts').OwnerRegistry} OwnerRegistry
+ * @typedef {ReturnType<typeof getPackSourceMeta>} PackSourceMeta
+ */
 
 // Metadata only: never load documents, descriptions, activities or effects.
 /** @type {readonly string[]} */
@@ -17,6 +36,10 @@ const CANONICAL_TYPES = new Set(["Item", ...DOCUMENT_TYPES]);
 const DOCUMENT_TYPE_SET = new Set(DOCUMENT_TYPES);
 const SPELL_SCHOOLS = new Set(["abj", "con", "div", "enc", "evo", "ill", "nec", "trs"]);
 
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 function jsonAtom(value) {
   if (value === null || value === undefined) return 'null';
   if (typeof value === 'string') return SAFE_JSON_ASCII.test(value) ? '"' + value + '"' : JSON.stringify(value);
@@ -25,8 +48,11 @@ function jsonAtom(value) {
   return JSON.stringify(value);
 }
 
+/** @param {unknown} value */
 const text = value => typeof value === "string" ? value.trim() : "";
+/** @param {unknown} value */
 const english = value => /^[A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*$/.test(text(value));
+/** @param {unknown} value */
 const nameKey = value => {
   const s = text(value);
   if (!s) return "";
@@ -36,11 +62,12 @@ const nameKey = value => {
   }
   return s.normalize("NFKC").toLowerCase().replace(/’/g,"'").replace(/\s+/g," ");
 };
+/** @param {unknown} value */
 const slug = value => nameKey(value).replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
 const identifier = validIdentifier;
 // Current Quick Insert compendium results omit the document type segment.
 /**
- * @param {import('../../../types/api-v1.d.ts').CanonicalUuidInput} item
+ * @param {CanonicalUuidInput} item
  * @returns {string}
  */
 export function canonicalUuid(item) {
@@ -55,15 +82,32 @@ export function canonicalUuid(item) {
   if (uuid.indexOf(".", d2 + 1) !== -1) return uuid;
   return uuid.slice(0, d2 + 1) + type + uuid.slice(d2);
 }
+/**
+ * @param {{ excluded?: unknown[] }} [value]
+ * @returns {{ excluded: string[] }}
+ */
 export function normalizeGrouping(value = {}) {
-  return {excluded: [...new Set((Array.isArray(value.excluded) ? value.excluded : []).filter(id => typeof id === 'string' && id.length < 500))]};
+  return {excluded: [...new Set((Array.isArray(value.excluded) ? value.excluded : []).filter(/** @returns {id is string} */ id => typeof id === 'string' && id.length < 500))]};
 }
+/**
+ * @param {CatalogSearchItem} item
+ * @param {CatalogInputEnvironment} [environment]
+ * @returns {{ rules: RulesEdition | null; conflict: boolean }}
+ */
 export function editionEvidence(item, environment={}) {
   const source=identifySource(item,environment);
   return {rules:source.rules,conflict:source.status==="edition-conflict"};
 }
 
+/**
+ * @param {CatalogSearchItem} item
+ * @param {string | undefined} packId
+ * @param {CatalogInputEnvironment} environment
+ * @param {PackSourceMeta} [packMeta]
+ * @returns {boolean}
+ */
 function isSrdItem(item, packId, environment, packMeta = null) {
+  /** @type {any} */
   const source = item.system?.source;
   if ((typeof source === "string" && SRD_PATTERN.test(source))
     || (typeof source?.book === "string" && SRD_PATTERN.test(source.book))
@@ -74,14 +118,14 @@ function isSrdItem(item, packId, environment, packMeta = null) {
   if (!packId) return false;
   if (packMeta) return packMeta.isSrdPack === true;
   if (environment.packMetaCache) {
-    return getPackSourceMeta(packId, environment)?.isSrdPack === true;
+    return getPackSourceMeta(packId, /** @type {CatalogPreparedEnvironment} */ (environment))?.isSrdPack === true;
   }
   const pack = environment.packs?.get(packId);
   if (!pack) return false;
   if (SRD_PATTERN.test(text(pack.metadata?.flags?.dnd5e?.sourceBook))
     || SRD_PATTERN.test(text(pack.title))
     || SRD_PATTERN.test(text(pack.metadata?.label))) return true;
-  const pkg = pack.metadata?.packageType === "system" ? environment.system : environment.modules?.get(pack.metadata?.packageName);
+  const pkg = pack.metadata?.packageType === "system" ? environment.system : pack.metadata?.packageName ? environment.modules?.get(pack.metadata.packageName) : undefined;
   const map = pkg?.flags?.dnd5e?.sourceBooks;
   if (map && typeof map === "object") {
     let first = null;
@@ -95,16 +139,30 @@ function isSrdItem(item, packId, environment, packMeta = null) {
   return false;
 }
 
+/**
+ * @param {CatalogSearchItem} item
+ * @param {CatalogInputEnvironment} [environment]
+ * @returns {boolean}
+ */
 export function isSrdSource(item, environment={}) {
   const packId = item.package || extractPackId({uuid: canonicalUuid(item)});
   return isSrdItem(item, packId, environment);
 }
 
+/**
+ * @param {CatalogSearchItem} item
+ * @param {string} uuid
+ * @param {string | undefined} packId
+ * @param {CatalogPreparedEnvironment} environment
+ * @param {PackSourceMeta} [packMeta]
+ * @returns {Record<string, any>}
+ */
 function indexEntry(item, uuid, packId, environment, packMeta = null) {
   if (packId) {
     const lastDot = uuid.lastIndexOf(".");
     const id = lastDot >= 0 ? uuid.slice(lastDot + 1) : uuid;
-    return (packMeta ? packMeta.pack : environment.packs?.get(packId))?.index?.get(id) ?? item;
+    const pack = /** @type {{ index?: { get(key: string): Record<string, any> | undefined } } | undefined} */ (packMeta ? packMeta.pack : environment.packs?.get(packId));
+    return pack?.index?.get(id) ?? item;
   }
   const parts=uuid.split('.');
   const collection=environment.collections?.get(parts[0]) ?? (parts[0]==='Item'?environment.items:parts[0]==='Actor'?environment.actors:null);
@@ -112,12 +170,17 @@ function indexEntry(item, uuid, packId, environment, packMeta = null) {
   if(parts.length===4) return (parts[2]==='Item'?document?.items:parts[2]==='JournalEntryPage'?document?.pages:null)?.get(parts[3])??item;
   return document??item;
 }
+/**
+ * @param {CatalogSearchItem} item
+ * @param {Record<string, any>} entry
+ * @returns {string}
+ */
 function originalName(item, entry) {
   let original = null;
   if (english(entry.originalName)) original = entry.originalName;
-  else if (english(entry.flags?.babele?.originalName)) original = entry.flags.babele.originalName;
+  else if (english(entry.flags?.babele?.originalName)) original = entry.flags?.babele?.originalName;
   else if (english(item.originalName)) original = item.originalName;
-  else if (english(item.flags?.babele?.originalName)) original = item.flags.babele.originalName;
+  else if (english(item.flags?.babele?.originalName)) original = item.flags?.babele?.originalName;
   if (original !== null) return text(original);
   // For untranslated or natively bilingual packs without originalName, require
   // the COMPLETE English segment to reproduce the COMPLETE stored identifier.
@@ -133,6 +196,11 @@ function originalName(item, entry) {
   }
   return candidate&&slug(candidate)===item.system?.identifier?text(candidate):"";
 }
+/**
+ * @param {CatalogSearchResult} result
+ * @param {CatalogPreparedEnvironment} environment
+ * @returns {DescribedEntry}
+ */
 function describe(result, environment) {
   const item=result.item,uuid=canonicalUuid(item),external=environment.externalIdentities?.get(uuid),
     supplied=external?.status==='ready'?external:null;
@@ -140,16 +208,22 @@ function describe(result, environment) {
   const packMeta = packId && environment.packMetaCache ? getPackSourceMeta(packId, environment) : null;
   const indexed=indexEntry(item,uuid,packId,environment,packMeta);
   const system = indexed === item || item.system === indexed.system ? (item.system ?? {}) : !item.system ? (indexed.system ?? {}) : !indexed.system ? item.system : {...item.system,...indexed.system};
-  const type=supplied?.type??item.subType;
+  const type=supplied?.type??item.subType??'';
   const source=identifySource(supplied?{uuid:item.uuid,source:item.source,system:{...system,source:{...system.source,rules:supplied.rules,page:supplied.page}}}:item,environment);
   const id=supplied?.identifier??identifier(system.identifier),name=supplied?.originalName??originalName(item,indexed);
   const spell=(!environment.system?.id||environment.system.id==="dnd5e")&&item.documentType==="Item"&&item.subType==="spell";
-  const suppliedConflict=supplied&&((system.identifier&&system.identifier!==supplied.identifier)||(item.subType&&item.subType!==supplied.type));
-  const suppliedEdition=supplied&&['2014','2024'].includes(system.source?.rules)&&system.source.rules!==supplied.rules;
-  const warning=suppliedEdition?'edition':suppliedConflict?'context-conflict':external&&!supplied?external.warning:source.status==="edition-conflict"?"edition":source.status==="source-conflict"?"source":
+  const suppliedConflict=Boolean(supplied&&((system.identifier&&system.identifier!==supplied.identifier)||(item.subType&&item.subType!==supplied.type)));
+  const suppliedEdition=Boolean(supplied&&['2014','2024'].includes(system.source?.rules)&&system.source.rules!==supplied.rules);
+  /** @type {ReviewReason | null} */
+  const warning=suppliedEdition?'edition':suppliedConflict?'context-conflict':external&&!supplied?(external.warning??null):source.status==="edition-conflict"?"edition":source.status==="source-conflict"?"source":
     !spell?null:!source.rules?"rules":!id?"identifier":
     !Number.isInteger(system.level)||system.level<0||system.level>9||!SPELL_SCHOOLS.has(system.school)?"spell":null;
-  let base = '', suffixBook = null, nameFingerprint = null, fingerprint = '';
+  let base = '';
+  /** @type {string | null} */
+  let suffixBook = null;
+  /** @type {string | null} */
+  let nameFingerprint = null;
+  let fingerprint = '';
   if (spell) {
     base = nameKey(name);
     if (name.endsWith(')')) {
@@ -157,11 +231,15 @@ function describe(result, environment) {
       if (suffix) {
         const candidates = environment.sourceCatalog.lookup(suffix[2]);
         if (candidates.length) {
+          /** @type {string[]} */
           const references = [];
-          for (let i = 0; i < source.references.length; i++) if (source.references[i].record) references.push(source.references[i].record.id);
+          for (let i = 0; i < source.references.length; i++) {
+            const record = source.references[i].record;
+            if (record) references.push(record.id);
+          }
           let matched = null, matchCount = 0;
           for (let i = 0; i < candidates.length; i++) if (references.includes(candidates[i].id)) { matched = candidates[i]; if (++matchCount > 1) break; }
-          if (matchCount === 1) { base = nameKey(suffix[1]); suffixBook = matched.id; }
+          if (matchCount === 1 && matched) { base = nameKey(suffix[1]); suffixBook = matched.id; }
         }
       }
     }
@@ -177,10 +255,17 @@ function describe(result, environment) {
     nameEvidence:null,_indexed:indexed,_originalName:name,_suppliedName:Boolean(supplied),
     documentType:item.documentType,sourceConflict:Boolean(suppliedEdition)||["edition-conflict","source-conflict"].includes(source.status),
     origin:text(indexed._stats?.compendiumSource ?? item._stats?.compendiumSource),
-    base,suffixBook,names,tags:automated?["automation"]:[],srd:isSrdItem(item,packId,environment,packMeta),key:null,risk:null,kind:null};
+    base,suffixBook,names,tags:automated?["automation"]:[],srd:isSrdItem(item,packId,environment,packMeta),key:null,risk:null,kind:null,
+    context:null,reason:null,groupReason:'identifier'};
 }
+/** @param {DescribedEntry | null | undefined} entry */
 const isOwnerEntry = entry => entry?.documentType === 'Item' && ['class', 'subclass', 'race', 'background'].includes(entry.type);
 
+/**
+ * @param {string} origin
+ * @param {string} documentType
+ * @returns {boolean}
+ */
 function isValidCompendiumOrigin(origin, documentType) {
   if (!origin.startsWith("Compendium.")) return false;
   const d1 = origin.indexOf(".", 11);
@@ -192,6 +277,11 @@ function isValidCompendiumOrigin(origin, documentType) {
   return origin.slice(d2 + 1, d3) === documentType && origin.indexOf(".", d3 + 1) === -1 && d3 + 1 < origin.length;
 }
 
+/**
+ * @param {DescribedEntry} entry
+ * @param {OwnerRegistry} owners
+ * @param {CatalogPreparedEnvironment} environment
+ */
 function finalizeEntry(entry, owners, environment) {
   entry.kind=entry.spell?'spell':entry.documentType==='Item'?entry.type:'document';
   entry.context=null;entry.contextJson='null';entry.reason=null;entry.groupReason='identifier';
@@ -199,6 +289,7 @@ function finalizeEntry(entry, owners, environment) {
   const knownDocument=entry.documentType==='Item'||DOCUMENT_TYPE_SET.has(entry.documentType)
     || Object.hasOwn(environment.system?.documentTypes??{},entry.documentType);
   const isItem=entry.documentType==='Item'&&(!environment.system?.id||environment.system.id==='dnd5e');
+  /** @type {{ context?: Record<string, unknown>; warning?: ReviewReason }} */
   const identity=isItem?(entry.externalContext?{context:entry.externalContext}:itemContext(entry,owners,environment)):{context:{documentType:entry.documentType,type:entry.type??null}};
   entry.warning=entry.warning||(!knownDocument||identity.warning==='unknown-type'?'unknown-type':isItem&&!entry.rules?'rules':isItem&&!entry.id?'identifier':identity.warning??null);
   entry.context=identity.context??null;
@@ -233,28 +324,49 @@ function finalizeEntry(entry, owners, environment) {
   entry.fingerprint = fingerprintHash(rawFingerprint);
 }
 
+/**
+ * @param {readonly CatalogSearchResult[]} results
+ * @param {CatalogInputEnvironment} [environment]
+ * @returns {{ entries: Map<string, DescribedEntry>; owners: OwnerRegistry; environment: CatalogPreparedEnvironment }}
+ */
 export function describeGroupingIndexWithOwners(results, environment={}) {
-  environment=prepareSourceEnvironment(environment);
+  const prepared=/** @type {CatalogPreparedEnvironment} */ (prepareSourceEnvironment(environment));
+  /** @type {Map<string, DescribedEntry>} */
   const entries=new Map();
   for (let i = 0; i < results.length; i++) {
-    const entry=describe(results[i],environment);
+    const entry=describe(results[i],prepared);
     entries.set(entry.uuid,entry);
   }
   const owners=prepareOwners(entries);
-  for (const entry of entries.values()) finalizeEntry(entry, owners, environment);
-  return {entries, owners, environment};
+  for (const entry of entries.values()) finalizeEntry(entry, owners, prepared);
+  return {entries, owners, environment: prepared};
 }
 
+/**
+ * @param {readonly CatalogSearchResult[]} results
+ * @param {CatalogInputEnvironment} [environment]
+ * @returns {Map<string, DescribedEntry>}
+ */
 export function describeGroupingIndex(results, environment={}) {
   return describeGroupingIndexWithOwners(results, environment).entries;
 }
 
+/**
+ * @param {Map<string, DescribedEntry> | null | undefined} previousDescribed
+ * @param {OwnerRegistry | null | undefined} previousOwners
+ * @param {readonly CatalogSearchResult[]} results
+ * @param {CatalogInputEnvironment} environment
+ * @param {Set<string> | null | undefined} dirtyUuids
+ * @returns {{ entries: Map<string, DescribedEntry>; owners: OwnerRegistry; environment: CatalogPreparedEnvironment }}
+ */
 export function updateDescribedGroupingIndex(previousDescribed, previousOwners, results, environment, dirtyUuids) {
   if (!previousDescribed || !previousOwners || !(dirtyUuids instanceof Set)) {
     return describeGroupingIndexWithOwners(results, environment);
   }
-  environment = prepareSourceEnvironment(environment);
+  const prepared = /** @type {CatalogPreparedEnvironment} */ (prepareSourceEnvironment(environment));
+  /** @type {Map<string, DescribedEntry>} */
   const nextEntries = new Map();
+  /** @type {DescribedEntry[]} */
   const toFinalize = [];
   let ownersChanged = false;
   for (let i = 0; i < results.length; i++) {
@@ -266,8 +378,8 @@ export function updateDescribedGroupingIndex(previousDescribed, previousOwners, 
       continue;
     }
     if (prev && isOwnerEntry(prev)) { ownersChanged = true; break; }
-    environment.sourceCache?.delete(result.item);
-    const entry = describe(result, environment);
+    prepared.sourceCache?.delete(result.item);
+    const entry = describe(result, prepared);
     if (isOwnerEntry(entry)) { ownersChanged = true; break; }
     nextEntries.set(uuid, entry);
     toFinalize.push(entry);
@@ -278,11 +390,17 @@ export function updateDescribedGroupingIndex(previousDescribed, previousOwners, 
     }
   }
   if (ownersChanged) {
-    return describeGroupingIndexWithOwners(results, {...environment, sourceCache: new WeakMap()});
+    return describeGroupingIndexWithOwners(results, {...prepared, sourceCache: new WeakMap()});
   }
-  for (let i = 0; i < toFinalize.length; i++) finalizeEntry(toFinalize[i], previousOwners, environment);
-  return {entries: nextEntries, owners: previousOwners, environment};
+  for (let i = 0; i < toFinalize.length; i++) finalizeEntry(toFinalize[i], previousOwners, prepared);
+  return {entries: nextEntries, owners: previousOwners, environment: prepared};
 }
+/**
+ * @template K, V
+ * @param {Map<K, V[]>} map
+ * @param {K} key
+ * @param {V} value
+ */
 function addTo(map,key,value) {
   let list = map.get(key);
   if (!list) { list = []; map.set(key, list); }
@@ -290,20 +408,46 @@ function addTo(map,key,value) {
 }
 
 /** Explicit computation, never invoked by ordinary search/index refresh. */
+/**
+ * @param {readonly CatalogSearchResult[]} results
+ * @param {CatalogInputEnvironment} [environment]
+ * @param {{ excluded: string[] }} [preferences]
+ * @param {{ includeRisk?: boolean }} [options]
+ * @returns {ReviewSnapshot}
+ */
 export function calculateGrouping(results,environment={},preferences=normalizeGrouping(),{includeRisk=false}={}) {
   return calculateDescribedGrouping(describeGroupingIndex(results,environment),preferences,{includeRisk});
 }
 
 // Work on fresh entry records: normalized metadata can be shared across reads
 // and previews, while candidate warnings and membership remain computation-local.
+/**
+ * @param {Map<string, DescribedEntry>} entries
+ * @returns {Map<string, DescribedEntry>}
+ */
 function copyEntries(entries) {
+  /** @type {Map<string, DescribedEntry>} */
   const out = new Map();
   for (const [id, entry] of entries) out.set(id, {...entry});
   return out;
 }
+/**
+ * @typedef {{ key: string; members: DescribedEntry[]; risk: 'implementation' | null; reason: string }} GroupingCandidate
+ */
+/**
+ * @param {Map<string, DescribedEntry>} described
+ * @param {{ excluded?: string[] }} [preferences]
+ * @param {{ includeRisk?: boolean }} [options]
+ * @returns {ReviewSnapshot}
+ */
 export function calculateDescribedGrouping(described,preferences=normalizeGrouping(),{includeRisk=false}={}) {
-  const buckets=new Map(),excluded=new Set(preferences.excluded??[]);
-  const groups=Object.create(null),records=Object.create(null);
+  /** @type {Map<string, DescribedEntry | DescribedEntry[]>} */
+  const buckets=new Map();
+  const excluded=new Set(preferences.excluded??[]);
+  /** @type {Record<string, ReviewGroup>} */
+  const groups=Object.create(null);
+  /** @type {Record<string, ReviewRecord>} */
+  const records=Object.create(null);
   for(const entry of described.values()) {
     const isExcluded = excluded.has(entry.uuid);
     records[entry.uuid] = {
@@ -311,23 +455,27 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
       nameFingerprint: null,
       key: null,
       warning: isExcluded ? "excluded" : entry.warning,
-      reason: isExcluded ? "excluded" : entry.warning ?? entry.reason ?? "no-match"
+      reason: isExcluded ? "excluded" : entry.warning ?? /** @type {ReviewReason | null} */ (entry.reason) ?? "no-match"
     };
     if(!entry.warning&&!isExcluded&&(entry.groupReason!=='origin'||entry.context?.origin)) {
       const key=entry.spell?`spell:${entry.rules}:${entry.id}`:
-        '['+jsonAtom(entry.documentType)+','+jsonAtom(entry.type)+','+jsonAtom(entry.rules)+','+jsonAtom(entry.groupReason==='origin'?entry.context.origin:entry.id)+']';
+        '['+jsonAtom(entry.documentType)+','+jsonAtom(entry.type)+','+jsonAtom(entry.rules)+','+jsonAtom(entry.groupReason==='origin'?entry.context?.origin:entry.id)+']';
       const existing = buckets.get(key);
       if (existing === undefined) buckets.set(key, entry);
       else if (Array.isArray(existing)) existing.push(entry);
       else buckets.set(key, [existing, entry]);
     }
   }
-  const candidates=new Map(),names=includeRisk?new Map():null;
+  /** @type {Map<string, GroupingCandidate>} */
+  const candidates=new Map();
+  /** @type {Map<string, GroupingCandidate[]> | null} */
+  const names=includeRisk?new Map():null;
   for(const [key,bucket] of buckets) {
     if (!Array.isArray(bucket)) {
       const m = bucket;
       if (m.spell) {
         if (names) {
+          /** @type {GroupingCandidate} */
           const candidate = {key, members: [m], risk: null, reason: "identifier"};
           candidates.set(key, candidate);
           if (m.base) addTo(names, `${m.rules}:${m.base}`, candidate);
@@ -355,12 +503,14 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
         }
         continue;
       }
+      /** @type {GroupingCandidate} */
       const candidate={key,members,risk:null,reason:"identifier"};candidates.set(key,candidate);
       if(names){
         if(members[0].base)addTo(names,`${members[0].rules}:${members[0].base}`,candidate);
         for(let i=1;i<members.length;i++)if(members[i].base&&members[i].base!==members[0].base)addTo(names,`${members[0].rules}:${members[i].base}`,candidate);
       }
     } else {
+      /** @type {Map<string, DescribedEntry[]>} */
       const contexts=new Map();
       for (let i=0;i<members.length;i++){
         const m=members[i];
@@ -386,6 +536,7 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
     }
   }
   if(names) for(const related of names.values()) {
+    /** @type {GroupingCandidate[]} */
     const clusters=[];
     const seenCluster=new Set();
     for(let i=0;i<related.length;i++){
@@ -425,18 +576,39 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
       if(candidate.risk)rec.nameFingerprint=e.nameFingerprint;
     }
     memberIds.sort();
-    groups[candidate.key]={kind:first.kind,context:first.context,rules:first.rules,level:first.level,school:first.school,risk:candidate.risk,reason:candidate.reason,members:memberIds};
+    /** @type {ReviewGroup} */
+    const group={kind:first.kind??'document',context:first.context,rules:first.rules,risk:candidate.risk,reason:candidate.reason,members:memberIds};
+    if (typeof first.level === 'number') group.level = first.level;
+    if (typeof first.school === 'string') group.school = first.school;
+    groups[candidate.key]=group;
   }
   return {version:1,ruleVersion:GROUP_RULE_VERSION,createdAt:Date.now(),includeRisk,records,groups,decisions:[]};
 }
 
 /** Applied membership only. New/changed/unauthorized records never acquire a
  * family during refresh; names and package versions are not identities. */
+/**
+ * @param {readonly CatalogSearchResult[]} results
+ * @param {CatalogInputEnvironment} [environment]
+ * @param {ReviewSnapshot | null} [snapshot]
+ * @param {{ excluded?: string[] }} [preferences]
+ */
 export function buildGroupingCatalog(results,environment={},snapshot=null,preferences=normalizeGrouping()) {
   return buildDescribedGroupingCatalog(describeGroupingIndex(results,environment),snapshot,preferences);
 }
+/**
+ * @param {Map<string, DescribedEntry>} described
+ * @param {ReviewSnapshot | null} [snapshot]
+ * @param {{ excluded?: readonly string[] }} [preferences]
+ * @returns {{ entries: Map<string, DescribedEntry>; groups: Map<string, DescribedEntry[]>; groupMemberIds: Map<string, string[]>; changed: number }}
+ */
 export function buildDescribedGroupingCatalog(described,snapshot=null,preferences=normalizeGrouping()) {
-  const entries=copyEntries(described),groups=new Map(),groupMemberIds=new Map(),excluded=new Set(preferences.excluded??[]);
+  const entries=copyEntries(described);
+  /** @type {Map<string, DescribedEntry[]>} */
+  const groups=new Map();
+  /** @type {Map<string, string[]>} */
+  const groupMemberIds=new Map();
+  const excluded=new Set(preferences.excluded??[]);
   const confirmed=new Set();
   const decisions=snapshot?.decisions;
   if(decisions?.length){
@@ -446,19 +618,20 @@ export function buildDescribedGroupingCatalog(described,snapshot=null,preference
     }
   }
   const snapRecords=snapshot?.records,snapGroups=snapshot?.groups,validRule=snapshot?.ruleVersion===GROUP_RULE_VERSION;
+  /** @type {Map<string, Set<string>>} */
   const memberSets=new Map();
   let changed=0;
   for(const entry of entries.values()) {
     const previous=snapRecords?.[entry.uuid];
     const prevKey=previous?.key;
-    const group=prevKey&&snapGroups?.[prevKey],manual=group?.reason==='reviewed-name';
-    const current=previous&&fingerprintsMatch(previous.fingerprint,entry.fingerprint)&&(!previous.nameFingerprint||previous.nameFingerprint===entry.nameFingerprint)&&(!manual||confirmed.has(prevKey));
+    const group=prevKey&&snapGroups?snapGroups[prevKey]:undefined,manual=group?.reason==='reviewed-name';
+    const current=Boolean(previous&&fingerprintsMatch(previous.fingerprint,entry.fingerprint)&&(!previous.nameFingerprint||previous.nameFingerprint===entry.nameFingerprint)&&(!manual||confirmed.has(/** @type {string} */ (prevKey))));
     const isExcluded=excluded.has(entry.uuid);
     if(!current||!validRule||(previous?.warning==="excluded")!==isExcluded)changed++;
     if(prevKey&&!current)entry.warning=entry.warning||"identity";
     if(isExcluded)entry.warning="excluded";
     let inGroup=false;
-    if(validRule&&current&&(!entry.warning||manual)&&!isExcluded&&group){
+    if(validRule&&current&&(!entry.warning||manual)&&!isExcluded&&group&&prevKey){
       if(group.members.length<=4) inGroup=group.members.includes(entry.uuid);
       else {
         let mset=memberSets.get(prevKey);
@@ -466,32 +639,42 @@ export function buildDescribedGroupingCatalog(described,snapshot=null,preference
         inGroup=mset.has(entry.uuid);
       }
     }
-    if(inGroup) {
+    if(inGroup && prevKey && group) {
       entry.key=prevKey;entry.risk=group.risk;entry.kind=group.kind;
       let bucket=groups.get(prevKey);
+      /** @type {string[]} */
       let idList;
       if(!bucket){
         bucket=[];groups.set(prevKey,bucket);
         idList=[];groupMemberIds.set(prevKey,idList);
       }else{
-        idList=groupMemberIds.get(prevKey);
+        idList=/** @type {string[]} */ (groupMemberIds.get(prevKey));
       }
       bucket.push(entry);
       idList.push(entry.uuid);
     } else if(current&&previous?.warning&&previous.warning!=="excluded"&&!entry.warning)entry.warning=previous.warning;
-    entry.reason=entry.key?null:entry.warning??(current&&previous.reason!=='excluded'?previous.reason:entry.reason??'awaiting-review');
+    entry.reason=entry.key?null:entry.warning??(current&&previous&&previous.reason!=='excluded'?previous.reason:entry.reason??'awaiting-review');
     entry.status=entry.key?'member':entry.warning==='identity'?'invalidated':
       (entry.warning==='edition'||entry.warning==='source'||entry.warning==='spell'||entry.warning==='context-conflict')?'conflict':
       entry.reason==='awaiting-review'?'pending':'independent';
-    entry.effectiveReason=inGroup?(group.reason??entry.reason):entry.reason;
+    entry.effectiveReason=inGroup&&group?(group.reason??entry.reason):entry.reason;
   }
   if(snapRecords)for(const uuid in snapRecords)if(Object.hasOwn(snapRecords,uuid)&&!entries.has(uuid))changed++;
   return {entries,groups,groupMemberIds,changed};
 }
 
+/**
+ * @param {ReviewSnapshot | { groups?: Record<string, { members: string[] }> } | null | undefined} previous
+ * @param {ReviewSnapshot | { records: Record<string, { key: string | null }>; groups: Record<string, { members: string[]; risk?: string | null }> }} next
+ * @param {{ excluded?: string[] }} [preferences]
+ * @returns {{ added: number; merged: number; split: number; groups: number; joined: number; independent: number; risky: number }}
+ */
 export function groupingDiff(previous,next,preferences=normalizeGrouping()) {
   const old=previous?.groups??{},groups=next.groups;
-  const before=new Map(),after=new Map();
+  /** @type {Map<string, string>} */
+  const before=new Map();
+  /** @type {Map<string, string>} */
+  const after=new Map();
   for(const key in old){
     if(!Object.hasOwn(old,key))continue;
     const members=old[key].members;

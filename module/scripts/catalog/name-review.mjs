@@ -1,8 +1,22 @@
+// @ts-check
 /** Name collisions are review candidates, never identity or alias evidence. */
+/**
+ * @typedef {import('../../../types/api-v1.d.ts').ComparedPair} ComparedPair
+ * @typedef {import('../../../types/api-v1.d.ts').NameSetGroupSummary} NameSetGroupSummary
+ * @typedef {import('../../../types/api-v1.d.ts').NameSetSummary} NameSetSummary
+ * @typedef {import('../../../types/api-v1.d.ts').PairClue} PairClue
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewDecision} ReviewDecision
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewReason} ReviewReason
+ * @typedef {import('../../../types/api-v1.d.ts').ReviewSnapshot} ReviewSnapshot
+ * @typedef {import('../../../types/internal.d.ts').DescribedEntry} DescribedEntry
+ * @typedef {import('../../../types/internal.d.ts').NameEvidenceItem} NameEvidenceItem
+ * @typedef {Map<string, string | null | { key?: string | null }>} KeyMap
+ */
 const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
 const MULTISPACE = /\s\s+|[\t\r\n\f\v]/;
 const BILINGUAL_PREFIX = /^([\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+)\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u;
 
+/** @param {unknown} value @returns {string} */
 export const normalizeName = value => {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -13,14 +27,22 @@ export const normalizeName = value => {
   }
   return trimmed.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
 };
+/** @param {readonly string[]} values */
 const unique = values => values.length <= 1 ? [...values] : [...new Set(values)].sort();
-const json = value => JSON.stringify(value ?? null,(_key,value)=>value instanceof Set?[...value].sort():value===undefined?null:value);
+/** @param {unknown} value @returns {string} */
+const json = value => JSON.stringify(value ?? null,(_key,val)=>val instanceof Set?[...val].sort():val===undefined?null:val);
+/** @param {unknown} value */
 const present = value => value !== undefined && value !== null && value !== '';
 
+/**
+ * @param {unknown} value
+ * @returns {unknown}
+ */
 function normalizeFieldValue(value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'object') return value;
   if (value instanceof Set) {
+    /** @type {unknown[]} */
     const out = [];
     for (const v of value) out.push(normalizeFieldValue(v));
     return out.sort();
@@ -32,17 +54,27 @@ function normalizeFieldValue(value) {
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return JSON.parse(json(value));
+  /** @type {Record<string, unknown>} */
   const out = {};
-  for (const key in value) {
-    if (Object.hasOwn(value, key)) out[key] = normalizeFieldValue(value[key]);
+  const record = /** @type {Record<string, unknown>} */ (value);
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) out[key] = normalizeFieldValue(record[key]);
   }
   return out;
 }
 
+/**
+ * @param {Record<string, any>} item
+ * @param {Record<string, any>} indexed
+ * @param {string} original
+ * @param {string | null} identifier
+ * @returns {NameEvidenceItem[]}
+ */
 export function nameEvidence(item, indexed, original, identifier) {
+  /** @type {NameEvidenceItem[]} */
   const evidence = [];
   const displayKey = normalizeName(item.name);
-  if (displayKey) evidence.push({key: displayKey, value: item.name, source: 'display'});
+  if (displayKey && typeof item.name === 'string') evidence.push({key: displayKey, value: item.name, source: 'display'});
   const o1 = indexed.originalName, o2 = indexed.flags?.babele?.originalName, o3 = item.originalName, o4 = item.flags?.babele?.originalName;
   const o1Key = o1 !== undefined ? normalizeName(o1) : '';
   if (o1Key) evidence.push({key: o1Key, value: o1, source: 'original'});
@@ -76,6 +108,10 @@ export function nameEvidence(item, indexed, original, identifier) {
   return evidence;
 }
 
+/**
+ * @param {DescribedEntry} entry
+ * @returns {NameEvidenceItem[]}
+ */
 export function entryNameEvidence(entry) {
   if (entry.nameEvidence) return entry.nameEvidence;
   const item = entry.result.item;
@@ -86,12 +122,21 @@ export function entryNameEvidence(entry) {
   return ev;
 }
 
+/**
+ * @param {KeyMap} keys
+ * @param {string} id
+ * @returns {string | null}
+ */
 function keyOf(keys, id) {
   const v = keys.get(id);
   if (v === undefined || v === null || typeof v === 'string') return v ?? null;
   return v.key ?? null;
 }
 
+/**
+ * @param {DescribedEntry} entry
+ * @returns {Record<string, unknown>}
+ */
 export function comparisonFields(entry) {
   const system = entry.system, context = entry.context;
   return {
@@ -114,18 +159,46 @@ export function comparisonFields(entry) {
 
 // Bind decisions to their complete inputs, including missing/conflicting raw
 // context. Changing those inputs reopens review; renaming case/spacing does not.
+/**
+ * @param {DescribedEntry} entry
+ * @returns {string}
+ */
 export function decisionEvidence(entry) {
   return json([entry.fingerprint,comparisonFields(entry),unique(entryNameEvidence(entry).map(e=>e.key)),entry.system.source??null]);
 }
+/**
+ * @param {ReviewDecision} decision
+ * @param {Map<string, DescribedEntry>} described
+ * @returns {boolean}
+ */
 export function decisionCurrent(decision, described) {
-  return decision.members.every(id=>described.has(id)&&decision.evidence[id]===decisionEvidence(described.get(id)));
+  return decision.members.every(id=>{
+    const entry=described.get(id);
+    return Boolean(entry&&decision.evidence[id]===decisionEvidence(entry));
+  });
 }
-const separatedBy = (decision,a,b) => decision.sides.some((side,index)=>side.includes(a)&&decision.sides[1-index].includes(b));
+/**
+ * @param {ReviewDecision} decision
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+const separatedBy = (decision,a,b) => {
+  const sides = decision.sides;
+  return Boolean(sides && sides.some((side,index)=>side.includes(a)&&sides[1-index].includes(b)));
+};
 
 const physical=new Set(['weapon','equipment','consumable','tool','loot','container','backpack']);
 const ruleKinds=new Set(['spell','feat','class','subclass','race','background','facility']);
+/** @param {DescribedEntry} e */
 const domainOf=e=>e.documentType!=='Item'?e.documentType:ruleKinds.has(e.type)?e.type:physical.has(e.type)?'physical':null;
 
+/**
+ * @param {DescribedEntry} a
+ * @param {DescribedEntry} b
+ * @param {{ keys?: KeyMap; decisions?: readonly ReviewDecision[] }} [options]
+ * @returns {Pick<ComparedPair, 'status' | 'basis' | 'reason'>}
+ */
 export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
   const ka=keyOf(keys,a.uuid);
   if(ka&&ka===keyOf(keys,b.uuid))return {status:'grouped',basis:'reviewed-group'};
@@ -142,8 +215,16 @@ export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
 }
 
 
+/**
+ * @param {DescribedEntry} a
+ * @param {DescribedEntry} b
+ * @param {{ keys?: KeyMap; decisions?: readonly ReviewDecision[] }} [options]
+ * @returns {Pick<ComparedPair, 'status' | 'basis' | 'reason' | 'clues'>}
+ */
 export function comparePair(a,b,options={}) {
-  const fieldsA=comparisonFields(a),fieldsB=comparisonFields(b),clues=[];
+  const fieldsA=comparisonFields(a),fieldsB=comparisonFields(b);
+  /** @type {PairClue[]} */
+  const clues=[];
   for(const field in fieldsA) {
     const left=fieldsA[field],right=fieldsB[field];
     const same = left === right || (typeof left === 'object' && typeof right === 'object' && left !== null && right !== null && json(left) === json(right));
@@ -153,11 +234,16 @@ export function comparePair(a,b,options={}) {
   return {...compareRelationship(a,b,options),clues};
 }
 
+/**
+ * @param {readonly ReviewDecision[]} decisions
+ * @returns {Map<string, Array<[string, number]>>}
+ */
 function buildDecisionSides(decisions) {
+  /** @type {Map<string, Array<[string, number]>>} */
   const sides = new Map();
   for (let i = 0; i < decisions.length; i++) {
     const decision = decisions[i];
-    if (decision.kind !== 'different') continue;
+    if (decision.kind !== 'different' || !decision.sides) continue;
     for (let index = 0; index < decision.sides.length; index++) {
       const side = decision.sides[index];
       for (let j = 0; j < side.length; j++) {
@@ -174,10 +260,18 @@ function buildDecisionSides(decisions) {
 // Cells share applied membership and every input that can explain separation.
 // Comparing representatives avoids quadratic scans of large edition families;
 // member-level differences are still computed for each displayed pair.
+/**
+ * @param {readonly string[]} members
+ * @param {Map<string, DescribedEntry>} described
+ * @param {KeyMap} keys
+ * @param {Map<string, Array<[string, number]>>} sides
+ * @returns {string[][]}
+ */
 function relationshipCells(members,described,keys,sides) {
+  /** @type {Map<string, string[]>} */
   const cells=new Map();
   for(let i=0;i<members.length;i++) {
-    const id=members[i], e=described.get(id), memberSides=sides.get(id);
+    const id=members[i], e=/** @type {DescribedEntry} */ (described.get(id)), memberSides=sides.get(id);
     const k=keyOf(keys,id);
     const typeWarn=e.warning==='unknown-type'||e.warning==='type-context';
     const signature=memberSides
@@ -189,11 +283,24 @@ function relationshipCells(members,described,keys,sides) {
   }
   return [...cells.values()];
 }
+/**
+ * @param {readonly string[][]} cells
+ * @returns {Generator<[string[], string[]], void, undefined>}
+ */
 function* cellPairs(cells) {
   for(let i=0;i<cells.length;i++)for(let j=i;j<cells.length;j++)if(i!==j||cells[i].length>1)yield [cells[i],cells[j]];
 }
+/**
+ * @param {Map<string, DescribedEntry>} described
+ * @param {KeyMap} keys
+ * @param {readonly ReviewDecision[]} [decisions]
+ * @returns {NameSetSummary[]}
+ */
 export function buildNameSets(described, keys, decisions=[]) {
-  const buckets=new Map(),sets=new Map();
+  /** @type {Map<string, string | Set<string>>} */
+  const buckets=new Map();
+  /** @type {Map<string, NameSetSummary>} */
+  const sets=new Map();
   const current=decisions.length?decisions.filter(d=>decisionCurrent(d,described)):[];
   const sides=current.length?buildDecisionSides(current):new Map();
   for(const entry of described.values()){
@@ -205,6 +312,7 @@ export function buildNameSets(described, keys, decisions=[]) {
         buckets.set(key,entry.uuid);
       }else if(typeof existing==='string'){
         if(existing!==entry.uuid){
+          /** @type {Set<string>} */
           const set=new Set();
           set.add(existing);
           set.add(entry.uuid);
@@ -228,11 +336,14 @@ export function buildNameSets(described, keys, decisions=[]) {
       outerCheck: for(let i=0;i<cells.length;i++){
         for(let j=i;j<cells.length;j++){
           if(i===j && cells[i].length<=1)continue;
-          if(compareRelationship(described.get(cells[i][0]),described.get(cells[j][0]),{keys,decisions:current}).status==='pending'){pending=true;break outerCheck;}
+          const leftEntry=/** @type {DescribedEntry} */ (described.get(cells[i][0]));
+          const rightEntry=/** @type {DescribedEntry} */ (described.get(cells[j][0]));
+          if(compareRelationship(leftEntry,rightEntry,{keys,decisions:current}).status==='pending'){pending=true;break outerCheck;}
         }
       }
     }
     if(!pending)continue;
+    /** @type {Map<string, string[]>} */
     const units=new Map();
     let groupCount=0;
     for(let i=0;i<members.length;i++){
@@ -241,15 +352,21 @@ export function buildNameSets(described, keys, decisions=[]) {
       if(!list){list=[];units.set(unitKey,list);if(entryKey)groupCount++;}
       list.push(id);
     }
-    const entries=new Array(members.length), fields=new Array(members.length);
+    /** @type {DescribedEntry[]} */
+    const entries=new Array(members.length);
+    /** @type {Array<Record<string, unknown>>} */
+    const fields=new Array(members.length);
+    /** @type {Set<ReviewReason>} */
     const warningsSet=new Set();
     for(let i=0;i<members.length;i++){
-      const e=described.get(members[i]);
+      const e=/** @type {DescribedEntry} */ (described.get(members[i]));
       entries[i]=e;
       fields[i]=comparisonFields(e);
       if(e.warning)warningsSet.add(e.warning);
     }
-    const firstFields=fields[0], differences=[];
+    const firstFields=fields[0];
+    /** @type {string[]} */
+    const differences=[];
     for(const field in firstFields){
       const base=firstFields[field];
       const baseIsObj=typeof base==='object'&&base!==null;
@@ -263,6 +380,7 @@ export function buildNameSets(described, keys, decisions=[]) {
         }
       }
     }
+    /** @type {NameSetGroupSummary[]} */
     const groups=[];
     for(const [, unitIds] of units) groups.push({key:keyOf(keys,unitIds[0]),members:unitIds});
     sets.set(signature,{differences,warnings:[...warningsSet].sort(),key:name,name:entries[0].names[0],members,matches:[name],
@@ -271,19 +389,33 @@ export function buildNameSets(described, keys, decisions=[]) {
   return [...sets.values()].sort((a,b)=>a.key.localeCompare(b.key));
 }
 
+/**
+ * @param {NameSetSummary} set
+ * @param {Map<string, DescribedEntry>} described
+ * @param {KeyMap} keys
+ * @param {readonly ReviewDecision[]} decisions
+ * @param {{ offset?: number; limit?: number }} [options]
+ * @returns {{ pairs: ComparedPair[]; total: number; offset: number; limit: number }}
+ */
 export function nameSetPairs(set,described,keys,decisions,{offset=0,limit=25}={}) {
-  const current=decisions.length?decisions.filter(d=>decisionCurrent(d,described)):[],result=[];
+  const current=decisions.length?decisions.filter(d=>decisionCurrent(d,described)):[];
+  /** @type {ComparedPair[]} */
+  const result=[];
   const sides=current.length?buildDecisionSides(current):new Map();
   let position=0;
   const cells=relationshipCells(set.members,described,keys,sides);
   outer:for(const status of ['pending','separate','grouped'])for(const [lefts,rights] of cellPairs(cells)) {
-    if(compareRelationship(described.get(lefts[0]),described.get(rights[0]),{keys,decisions:current}).status!==status)continue;
+    const repLeft=/** @type {DescribedEntry} */ (described.get(lefts[0]));
+    const repRight=/** @type {DescribedEntry} */ (described.get(rights[0]));
+    if(compareRelationship(repLeft,repRight,{keys,decisions:current}).status!==status)continue;
     const count=lefts===rights?lefts.length*(lefts.length-1)/2:lefts.length*rights.length;
     if(position+count<=offset){position+=count;continue;}
     for(let i=0;i<lefts.length;i++)for(let j=lefts===rights?i+1:0;j<rights.length;j++) {
       if(position++<offset)continue;
       const left=lefts[i],right=rights[j];
-      result.push({left,right,...comparePair(described.get(left),described.get(right),{keys,decisions:current})});
+      const leftEntry=/** @type {DescribedEntry} */ (described.get(left));
+      const rightEntry=/** @type {DescribedEntry} */ (described.get(right));
+      result.push({left,right,...comparePair(leftEntry,rightEntry,{keys,decisions:current})});
       if(result.length===limit)break outer;
     }
   }
@@ -292,30 +424,40 @@ export function nameSetPairs(set,described,keys,decisions,{offset=0,limit=25}={}
 
 /** Decisions are explicit review records. Incomplete observation retains them
  * but cannot activate them or supply missing evidence. */
+/**
+ * @param {ReviewSnapshot} snapshot
+ * @param {Map<string, DescribedEntry>} described
+ * @param {readonly ReviewDecision[]} decisions
+ * @param {readonly string[]} [excluded]
+ * @returns {ReviewSnapshot}
+ */
 export function applyNameDecisions(snapshot,described,decisions,excluded=[]) {
   if (!decisions || !decisions.length) {
     snapshot.decisions = [];
     return snapshot;
   }
-  snapshot.decisions=structuredClone(decisions);
+  snapshot.decisions=structuredClone(/** @type {ReviewDecision[]} */ (decisions));
   const current=decisions.filter(d=>decisionCurrent(d,described)),blocked=new Set(excluded);
+  /** @param {string} id */
   const detach=id=>{
     const record=snapshot.records[id];if(!record)return;
-    const group=snapshot.groups[record.key];
+    const group=record.key?snapshot.groups[record.key]:undefined;
     if(group){group.members=group.members.filter(member=>member!==id);if(group.members.length<2){
       for(const member of group.members){snapshot.records[member].key=null;snapshot.records[member].reason='no-match';}
-      delete snapshot.groups[record.key];
+      if(record.key)delete snapshot.groups[record.key];
     }}
     record.key=null;record.reason=record.warning??'no-match';
   };
   // Explicit separation wins over automatic identity on later recalculation.
   for(const d of current.filter(d=>d.kind==='different')) {
+    const sides=d.sides;
+    if(!sides)continue;
     let serial=0;
     for(const [key,group] of Object.entries(snapshot.groups)) {
-      if(!d.sides.every(side=>side.some(id=>group.members.includes(id))))continue;
+      if(!sides.every(side=>side.some(id=>group.members.includes(id))))continue;
       // Split a conflicting automatic family along the two reviewed sides.
       // Unmentioned members form their own remainder, never an inferred side.
-      const parts=[...d.sides.map(side=>group.members.filter(id=>side.includes(id))),group.members.filter(id=>!d.members.includes(id))];
+      const parts=[...sides.map(side=>group.members.filter(id=>side.includes(id))),group.members.filter(id=>!d.members.includes(id))];
       delete snapshot.groups[key];
       for(const part of parts) {
         const splitKey=`reviewed-split:${d.key}:${serial++}`;
@@ -326,11 +468,16 @@ export function applyNameDecisions(snapshot,described,decisions,excluded=[]) {
   }
   for(const d of current.filter(d=>d.kind==='same')) {
     if(d.members.some(id=>blocked.has(id)))continue;
-    if(current.some(other=>other.kind==='different'&&other.sides.every(side=>side.some(id=>d.members.includes(id)))))continue;
+    if(current.some(other=>other.kind==='different'&&other.sides?.every(side=>side.some(id=>d.members.includes(id)))))continue;
     for(const id of d.members)detach(id);
     const key=d.key,first=described.get(d.members[0]);
-    snapshot.groups[key]={kind:first.kind,rules:first.rules,context:{},risk:null,reason:'reviewed-name',members:[...d.members]};
-    for(const id of d.members){const e=described.get(id);snapshot.records[id]={fingerprint:e.fingerprint,nameFingerprint:null,key,warning:e.warning,reason:null};}
+    if(!first)continue;
+    snapshot.groups[key]={kind:first.kind??'document',rules:first.rules,context:{},risk:null,reason:'reviewed-name',members:[...d.members]};
+    for(const id of d.members){
+      const e=described.get(id);
+      if(!e)continue;
+      snapshot.records[id]={fingerprint:e.fingerprint,nameFingerprint:null,key,warning:e.warning,reason:null};
+    }
   }
   return snapshot;
 }

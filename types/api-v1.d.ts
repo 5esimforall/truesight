@@ -1,6 +1,6 @@
 export type RulesEdition = '2014' | '2024';
 
-export type ChangeDomain = 'identity' | 'names' | 'access' | 'sources' | 'review' | 'display';
+export type ChangeDomain = 'identity' | 'names' | 'access' | 'sources' | 'review' | 'display' | 'publication';
 
 export interface DomainChangeEvent {
   readonly changes: readonly ChangeDomain[];
@@ -109,9 +109,7 @@ export interface SourcePackageLike {
   flags?: {
     dnd5e?: { sourceBooks?: Record<string, string> };
     truesight?: { publications?: PublicationInput[] };
-    [key: string]: unknown;
   };
-  [key: string]: unknown;
 }
 
 export interface SourcePackLike {
@@ -121,12 +119,9 @@ export interface SourcePackLike {
     label?: string;
     flags?: {
       dnd5e?: { sourceBook?: string };
-      [key: string]: unknown;
     };
-    [key: string]: unknown;
   };
   title?: string;
-  [key: string]: unknown;
 }
 
 export interface SourceEnvironment {
@@ -254,9 +249,9 @@ export type CatalogStatusState = 'not-ready' | 'ready' | 'unreviewed' | 'failed'
 
 export interface CatalogStatus {
   apiVersion: 1;
-  ruleVersion: number;
-  revision: number;
-  generation: number;
+  ruleVersion?: number;
+  revision?: number;
+  generation?: number;
   status: CatalogStatusState;
   revisions?: CatalogRevisions;
   scope?: 'world';
@@ -330,6 +325,9 @@ export interface CatalogGroupEntry {
 }
 
 export interface CatalogReadResult extends CatalogStatus {
+  ruleVersion: number;
+  revision: number;
+  generation: number;
   changed: number;
   excludedCount?: number;
   entries: Map<string, CatalogMemberEntry>;
@@ -524,9 +522,25 @@ export interface ExclusionRequest {
   excluded: boolean;
 }
 
+export interface NameDecisionPreview {
+  request: NameDecisionRequest;
+  members: string[];
+  sides: [string[], string[]] | null;
+  reason: string;
+  clues: Array<ComparedPair & { left: string; right: string }>;
+  comparison: {
+    fields: string[];
+    entries: Array<{ uuid: string; fields: Record<string, unknown>; warning: ReviewReason | null }>;
+  };
+  [key: string]: unknown;
+}
+
 export interface CatalogPreview extends CatalogStatus {
+  ruleVersion: number;
+  revision: number;
+  generation: number;
   id: string;
-  decision: Record<string, unknown> | null;
+  decision: NameDecisionPreview | null;
   exclusion: {
     request: ExclusionRequest;
     members: string[];
@@ -544,7 +558,7 @@ export interface CatalogPreview extends CatalogStatus {
     independent: number;
     risky: number;
   };
-  groups: Array<ReviewGroup & { key: string; members: Array<{ uuid: string; name: string | undefined }> }>;
+  groups: Array<Omit<ReviewGroup, 'members'> & { key: string; members: Array<{ uuid: string; name: string | undefined }> }>;
   independent: Array<{ uuid: string; name: string | undefined; reason: ReviewReason | null }>;
 }
 

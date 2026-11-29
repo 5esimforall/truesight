@@ -1,3 +1,42 @@
+// @ts-check
+/**
+ * @typedef {import('../../types/api-v1.d.ts').CatalogIndexedMemberEntry} CatalogIndexedMemberEntry
+ * @typedef {import('../../types/api-v1.d.ts').CatalogMemberEntry} CatalogMemberEntry
+ * @typedef {import('../../types/api-v1.d.ts').RulesEdition} RulesEdition
+ * @typedef {{
+ *   key: string;
+ *   members: string[];
+ *   kind?: string;
+ *   rules?: RulesEdition | null;
+ *   reason?: string;
+ *   risk?: 'implementation' | null;
+ * }} ReviewGroupLike
+ * @typedef {{
+ *   entries: Map<string, CatalogMemberEntry | (Partial<CatalogIndexedMemberEntry> & { uuid: string; key: string | null; names?: string[] })>;
+ *   groups: Map<string, ReviewGroupLike>;
+ * }} ReviewViewLike
+ * @typedef {{
+ *   groups: Array<{ key: string; kind?: string; rules?: RulesEdition | null; reason?: string; risk?: 'implementation' | null; members: Array<{ uuid: string }> }>;
+ *   independent: Array<{ uuid: string; name?: string; reason: string | null }>;
+ * }} ReviewPreviewLike
+ * @typedef {{
+ *   key: string;
+ *   name: string;
+ *   members: string[];
+ *   change: string;
+ *   previous: ReviewGroupLike[];
+ *   independent?: boolean;
+ *   reason?: string | null;
+ *   kind?: string;
+ *   rules?: RulesEdition | null;
+ *   risk?: 'implementation' | null;
+ * }} ReviewRow
+ */
+/**
+ * @param {readonly string[]} a
+ * @param {readonly string[]} b
+ * @returns {boolean}
+ */
 const sameMembers = (a, b) => {
   if (a.length !== b.length) return false;
   if (a.length <= 4) return a.every(id => b.includes(id));
@@ -5,25 +44,34 @@ const sameMembers = (a, b) => {
   return a.every(id => bSet.has(id));
 };
 
+/**
+ * @param {ReviewViewLike} view
+ * @param {ReviewPreviewLike | null} [preview]
+ * @returns {ReviewRow[]}
+ */
 export function reviewRows(view, preview = null) {
   const before = [...view.groups.values()];
   const entries = view.entries;
   if (!preview) {
+    /** @type {ReviewRow[]} */
     const rows = new Array(before.length);
     for (let i = 0; i < before.length; i++) {
       const group = before[i];
+      const firstEntry = entries.get(group.members[0]);
+      const firstName = firstEntry && 'names' in firstEntry ? firstEntry.names?.[0] : undefined;
       rows[i] = {
         ...group,
         change: 'current',
         previous: [group],
-        name: entries.get(group.members[0])?.names?.[0] ?? group.key
+        name: firstName ?? group.key
       };
     }
     for (const entry of entries.values()) {
       if (!entry.key) {
+        const firstName = 'names' in entry ? entry.names?.[0] : undefined;
         rows.push({
           key: entry.uuid,
-          name: entry.names?.[0] ?? entry.uuid,
+          name: firstName ?? entry.uuid,
           members: [entry.uuid],
           independent: true,
           reason: entry.reason,
@@ -35,6 +83,7 @@ export function reviewRows(view, preview = null) {
     return rows;
   }
 
+  /** @type {Map<string, number[]>} */
   const beforeByMember = new Map();
   for (let i = 0; i < before.length; i++) {
     const members = before[i].members;
@@ -48,11 +97,14 @@ export function reviewRows(view, preview = null) {
 
   const touchedBefore = new Uint8Array(before.length);
   const after = preview.groups;
+  /** @type {ReviewRow[]} */
   const rows = [];
   for (let i = 0; i < after.length; i++) {
     const group = after[i];
     const rawMembers = group.members;
+    /** @type {string[]} */
     const members = new Array(rawMembers.length);
+    /** @type {number[] | null} */
     let prevIndices = null;
     for (let j = 0; j < rawMembers.length; j++) {
       const id = rawMembers[j].uuid;
@@ -67,6 +119,7 @@ export function reviewRows(view, preview = null) {
         }
       }
     }
+    /** @type {ReviewGroupLike[]} */
     let previous = [];
     let change = 'added';
     if (prevIndices) {
@@ -80,23 +133,27 @@ export function reviewRows(view, preview = null) {
       }
       change = isUnchanged ? 'unchanged' : 'adjusted';
     }
+    const firstEntry = entries.get(members[0]);
+    const firstName = firstEntry && 'names' in firstEntry ? firstEntry.names?.[0] : undefined;
     rows.push({
       ...group,
       members,
       change,
       previous,
-      name: entries.get(members[0])?.names?.[0] ?? group.key
+      name: firstName ?? group.key
     });
   }
 
   for (let i = 0; i < before.length; i++) {
     if (!touchedBefore[i]) {
       const group = before[i];
+      const firstEntry = entries.get(group.members[0]);
+      const firstName = firstEntry && 'names' in firstEntry ? firstEntry.names?.[0] : undefined;
       rows.push({
         ...group,
         change: 'removed',
         previous: [group],
-        name: entries.get(group.members[0])?.names?.[0] ?? group.key
+        name: firstName ?? group.key
       });
     }
   }
@@ -104,9 +161,11 @@ export function reviewRows(view, preview = null) {
   const independent = preview.independent;
   for (let i = 0; i < independent.length; i++) {
     const entry = independent[i];
+    const existing = entries.get(entry.uuid);
+    const existingName = existing && 'names' in existing ? existing.names?.[0] : undefined;
     rows.push({
       key: entry.uuid,
-      name: entries.get(entry.uuid)?.names?.[0] ?? entry.name ?? entry.uuid,
+      name: existingName ?? entry.name ?? entry.uuid,
       members: [entry.uuid],
       independent: true,
       reason: entry.reason,
@@ -117,14 +176,22 @@ export function reviewRows(view, preview = null) {
   return rows;
 }
 
+/**
+ * @param {ReviewRow} row
+ * @param {ReviewViewLike} view
+ * @param {string} needle
+ * @param {boolean} hasSpace
+ * @returns {boolean}
+ */
 function rowMatchesNeedle(row, view, needle, hasSpace) {
   if (row.name && row.name.toLocaleLowerCase().includes(needle)) return true;
   if (row.key && row.key.toLocaleLowerCase().includes(needle)) return true;
   const entries = view.entries;
   const members = row.members;
   for (let i = 0; i < members.length; i++) {
-    const e = entries.get(members[i]);
-    if (!e) continue;
+    const raw = entries.get(members[i]);
+    if (!raw || !('names' in raw)) continue;
+    const e = raw;
     const names = e.names;
     if (names) {
       for (let j = 0; j < names.length; j++) {
@@ -133,10 +200,10 @@ function rowMatchesNeedle(row, view, needle, hasSpace) {
     }
     const id = e.evidence?.identifier;
     if (id && id.toLocaleLowerCase().includes(needle)) return true;
-    const raw = e.evidence?.source?.raw;
-    if (raw) {
-      for (let j = 0; j < raw.length; j++) {
-        const v = raw[j].value;
+    const rawSource = e.evidence?.source?.raw;
+    if (rawSource) {
+      for (let j = 0; j < rawSource.length; j++) {
+        const v = rawSource[j].value;
         if (v && v.toLocaleLowerCase().includes(needle)) return true;
       }
     }
@@ -144,8 +211,9 @@ function rowMatchesNeedle(row, view, needle, hasSpace) {
   if (!hasSpace) return false;
   const parts = [row.name, row.key];
   for (let i = 0; i < members.length; i++) {
-    const e = entries.get(members[i]);
-    if (!e) continue;
+    const raw = entries.get(members[i]);
+    if (!raw || !('names' in raw)) continue;
+    const e = raw;
     if (e.names) for (const n of e.names) if (n) parts.push(n);
     if (e.evidence?.identifier) parts.push(e.evidence.identifier);
     if (e.evidence?.source?.raw) for (const r of e.evidence.source.raw) if (r.value) parts.push(r.value);
@@ -153,10 +221,18 @@ function rowMatchesNeedle(row, view, needle, hasSpace) {
   return parts.filter(Boolean).join(' ').toLocaleLowerCase().includes(needle);
 }
 
+/**
+ * @param {readonly ReviewRow[]} rows
+ * @param {ReviewViewLike} view
+ * @param {string} filter
+ * @param {string} [query]
+ * @returns {ReviewRow[]}
+ */
 export function filterReviewRows(rows, view, filter, query = '') {
   const needle = query.trim().toLocaleLowerCase();
   const hasSpace = needle.includes(' ');
   const isChanges = filter === 'changes';
+  /** @type {ReviewRow[]} */
   const out = [];
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
