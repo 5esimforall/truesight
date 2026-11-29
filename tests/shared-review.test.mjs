@@ -4,6 +4,7 @@ import {createRuntime} from '../module/scripts/runtime.mjs';
 import {createPublisher} from '../module/scripts/catalog/publisher.mjs';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
 import {connectCatalog, catalog} from '../module/scripts/catalog/api.mjs';
+import {readReview} from '../module/scripts/catalog/state.mjs';
 import {groupingFixture, spell} from './catalog-fixture.mjs';
 
 function hooks() {
@@ -82,11 +83,12 @@ test('recalculation preserves absent relationships, exclusions and undo without 
   gm.f.rows=gm.f.rows.slice(1);gm.f.rows.push(spell('new'));
   gm.runtime.invalidate('index');const preview=gm.runtime.preview({includeRisk:true});assert.equal(preview.retained,1);
   await gm.runtime.apply(preview.id);
-  const saved=w.values.get('truesight.review');assert.ok(saved.excluded.includes(missing.item.uuid));
-  assert.ok(saved.active.records[missing.item.uuid]);
-  assert.equal(saved.active.records[visible.item.uuid].key,saved.active.records[missing.item.uuid].key);
+  const saved=w.values.get('truesight.review');assert.equal(saved.schemaVersion,2);assert.ok(saved.excluded.includes(missing.item.uuid));
+  const decoded=readReview(saved);
+  assert.ok(decoded.active.records[missing.item.uuid]);
+  assert.equal(decoded.active.records[visible.item.uuid].key,decoded.active.records[missing.item.uuid].key);
   assert.equal(gm.runtime.getMember(gm.f.rows.at(-1).item.uuid).key,null);
-  await gm.runtime.undo();assert.ok(w.values.get('truesight.review').active.records[missing.item.uuid]);
+  await gm.runtime.undo();assert.ok(readReview(w.values.get('truesight.review')).active.records[missing.item.uuid]);
 });
 
 

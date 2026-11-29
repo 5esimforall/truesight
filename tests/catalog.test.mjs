@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
-import {validSnapshot, readReview, snapshotsEqual} from '../module/scripts/catalog/state.mjs';
-import {describeGroupingIndex, calculateDescribedGrouping} from '../module/scripts/catalog/identity.mjs';
+import {validSnapshot, readReview, snapshotsEqual, encodeReview, encodeSnapshot, decodeCompactSnapshot} from '../module/scripts/catalog/state.mjs';
+import {describeGroupingIndex, calculateDescribedGrouping, GROUP_RULE_VERSION} from '../module/scripts/catalog/identity.mjs';
+import {fingerprintHash, fingerprintsMatch} from '../module/scripts/catalog/fingerprint.mjs';
 import {buildPublicationCatalog, parseCitations} from '../module/scripts/catalog/publications.mjs';
 import {prepareSourceEnvironment, identifySource} from '../module/scripts/catalog/source-resolution.mjs';
+import {planAliases} from '../module/scripts/names/resolver.mjs';
 import {connectCatalog, catalog} from '../module/scripts/catalog/api.mjs';
 import {loadGrouping, itemGroups} from '../module/scripts/names/groups.mjs';
 import {createRuntime, permitted} from '../module/scripts/runtime.mjs';
@@ -797,4 +799,175 @@ test('calculateDescribedGrouping does not mutate shared described entries across
     assert.equal(e.risk, null);
     assert.equal(e.warning, null);
   }
+});
+
+test('compact v2 encodeReview and decodeCompactSnapshot round-trip all record/group/decision variants losslessly and reject malformed wire data', () => {
+  const mkSpell = key => ({
+    kind: 'spell', context: null, rules: '2014', risk: 'implementation', reason: 'source-suffix',
+    level: 3, school: 'evo', members: ['Compendium.a.b.Item.1', 'Compendium.a.b.Item.2']
+  });
+  const mkFeat = () => ({
+    kind: 'feat', rules: '2024', risk: null, reason: 'item-identity',
+    context: {category: 'class', subtype: '', baseItem: '', owners: [], level: 2, prerequisites: [], requirements: null},
+    members: ['Compendium.a.b.Item.3', 'Item.worldFeat']
+  });
+  const mkManual = () => ({
+    kind: 'spell', context: {}, rules: null, risk: null, reason: 'reviewed-name',
+    members: ['Compendium.c.d.Item.z', 'Compendium.c.d.Item.a'] // deliberately unsorted to exercise len-8 meta.members
+  });
+  const decSame = {
+    key: 'reviewed-name:5', kind: 'same', reason: 'Manual merge',
+    members: ['Compendium.c.d.Item.z', 'Compendium.c.d.Item.a'], sides: null,
+    evidence: {'Compendium.c.d.Item.z': 'ev1', 'Compendium.c.d.Item.a': 'ev2'}
+  };
+  const decDiff = {
+    key: 'reviewed-name:6', kind: 'different', reason: 'Distinct rules',
+    members: ['Item.indNomatch', 'Item.indRules'], sides: [['Item.indNomatch'], ['Item.indRules']],
+    evidence: {'Item.indNomatch': 'ev3', 'Item.indRules': 'ev4'}
+  };
+  const snap = {
+    version: 1, ruleVersion: GROUP_RULE_VERSION, createdAt: 1700000000000, includeRisk: true,
+    records: {
+      'Compendium.a.b.Item.1': {fingerprint: fingerprintHash('s1'), nameFingerprint: '["alpha",null]', key: 'g:spell', warning: null, reason: null},
+      'Compendium.a.b.Item.2': {fingerprint: fingerprintHash('s2'), nameFingerprint: '["alpha","phb"]', key: 'g:spell', warning: null, reason: null},
+      'Compendium.a.b.Item.3': {fingerprint: fingerprintHash('f1'), nameFingerprint: null, key: 'g:feat', warning: null, reason: null},
+      'Item.worldFeat': {fingerprint: fingerprintHash('f2'), nameFingerprint: null, key: 'g:feat', warning: null, reason: null},
+      'Compendium.c.d.Item.z': {fingerprint: fingerprintHash('m1'), nameFingerprint: null, key: 'reviewed-name:5', warning: 'spell', reason: null},
+      'Compendium.c.d.Item.a': {fingerprint: fingerprintHash('m2'), nameFingerprint: null, key: 'reviewed-name:5', warning: null, reason: null},
+      'Item.indNomatch': {fingerprint: fingerprintHash('n1'), nameFingerprint: null, key: null, warning: null, reason: 'no-match'},
+      'Item.indRules': {fingerprint: fingerprintHash('r1'), nameFingerprint: null, key: null, warning: 'rules', reason: 'rules'},
+      'Item.indOrigin': {fingerprint: fingerprintHash('o1'), nameFingerprint: null, key: null, warning: null, reason: 'origin'},
+      'Compendium.x.y.Item.dupWarn': {fingerprint: fingerprintHash('w1'), nameFingerprint: null, key: null, warning: 'identity', reason: 'awaiting-review'}
+    },
+    groups: {'g:spell': mkSpell('g:spell'), 'g:feat': mkFeat(), 'reviewed-name:5': mkManual()},
+    decisions: [decSame, decDiff]
+  };
+  const state = {
+    schemaVersion: 1, revision: 7, active: snap,
+    previous: {active: null, sameActive: true, excluded: ['Item.indRules']},
+    excluded: [], publisherId: 'gm1', publishedAt: 1700000001234, operation: 'apply'
+  };
+  const encoded = encodeReview(state);
+  assert.equal(encoded.schemaVersion, 2);
+  const wire = JSON.parse(JSON.stringify(encoded));
+  const roundTripped = readReview(wire);
+  assert.deepEqual(roundTripped, state);
+
+  // Also test encoding a state with full previous.active and __proto__ UUID safety.
+  const snapWithProto = structuredClone(snap);
+  Object.defineProperty(snapWithProto.records, '__proto__', {
+    value: {fingerprint: fingerprintHash('p'), nameFingerprint: null, key: null, warning: null, reason: 'origin'},
+    enumerable: true, writable: true, configurable: true
+  });
+  const fullPrevState = {schemaVersion: 1, revision: 8, active: snapWithProto, previous: {active: snap, excluded: []}, excluded: ['__proto__']};
+  const wireFull = JSON.parse(JSON.stringify(encodeReview(fullPrevState)));
+  const decodedFull = readReview(wireFull);
+  assert.equal(Object.hasOwn(decodedFull.active.records, '__proto__'), true);
+  assert.equal(Object.getPrototypeOf(decodedFull.active.records), Object.prototype);
+  assert.deepEqual(decodedFull, fullPrevState);
+
+  // Strict rejection on malformed compact v2 structures.
+  const baseCompact = JSON.parse(JSON.stringify(encodeSnapshot(snap)));
+  assert.ok(decodeCompactSnapshot(baseCompact));
+  const badCases = [
+    c => { c.p.push('extra'); },
+    c => { c.r[0][0][2] = 999; },
+    c => { c.r[c.p.indexOf('')].find(t => t[0] === 'Item.indRules')[2] = -999; },
+    c => { c.p.push('Compendium.a.b.Item.'); c.r.push([['1', 'dup']]); },
+    c => { c.r[0] = c.r[0].filter(t => t[0] !== '1'); c.r[0].push(['1', 'x']); },
+    c => { c.g[0][0] = c.g[1][0]; },
+    c => { c.d[0].members.pop(); },
+    c => { c.g[2][7].members = ['Item.worldFeat']; }
+  ];
+  for (const mutate of badCases) {
+    const copy = structuredClone(baseCompact);
+    mutate(copy);
+    assert.equal(decodeCompactSnapshot(copy), null);
+  }
+  assert.throws(() => readReview({
+    schemaVersion: 2, revision: 1, active: baseCompact,
+    previous: {active: baseCompact, sameActive: true, excluded: []}, excluded: []
+  }), /Invalid undo state/);
+});
+
+test('hashed fingerprints remain backwards-compatible with legacy raw-JSON v0.1.14 snapshots and detect mutations', async () => {
+  const fpA = fingerprintHash('["Item","spell","alpha","2014",1,"abj",null]');
+  const fpB = fingerprintHash('["Item","spell","alpha","2014",2,"abj",null]');
+  assert.match(fpA, /^h1:[A-Za-z0-9_-]{22}$/);
+  assert.equal(fpA, fingerprintHash('["Item","spell","alpha","2014",1,"abj",null]'));
+  assert.notEqual(fpA, fpB);
+  assert.equal(fingerprintsMatch('["Item","spell","alpha","2014",1,"abj",null]', fpA), true);
+  assert.equal(fingerprintsMatch('["Item","spell","alpha","2014",2,"abj",null]', fpA), false);
+
+  const s1 = spell('s1', {name: 'Alpha', system: {identifier: 'alpha', source: {book: 'PHB', rules: '2014'}, level: 1, school: 'abj'}});
+  const s2 = spell('s2', {name: 'Alpha 2', system: {identifier: 'alpha', source: {book: 'PHB', rules: '2014'}, level: 1, school: 'abj'}});
+  const f1 = {item: {uuid: 'Compendium.fixture.spells.Item.f1', package: 'fixture.spells', name: 'Feat 1', documentType: 'Item', subType: 'feat', system: {identifier: 'feat-1', type: {value: 'feat', subtype: '', baseItem: ''}, requirements: '', prerequisites: {}, source: {book: 'PHB', rules: '2014'}}}};
+  const f2 = {item: {uuid: 'Compendium.fixture.spells.Item.f2', package: 'fixture.spells', name: 'Feat 2', documentType: 'Item', subType: 'feat', system: {identifier: 'feat-1', type: {value: 'feat', subtype: '', baseItem: ''}, requirements: '', prerequisites: {}, source: {book: 'PHB', rules: '2014'}}}};
+  const rows = [s1, s2, f1, f2];
+  const env = groupingFixture().environment;
+  const legacySaved = {
+    schemaVersion: 1, revision: 1, excluded: [], previous: null,
+    active: {
+      version: 1, ruleVersion: GROUP_RULE_VERSION, createdAt: 1, includeRisk: false, decisions: [],
+      records: {
+        [s1.item.uuid]: {fingerprint: '["Item","spell","alpha","2014",1,"abj",null]', nameFingerprint: null, key: 'spell:2014:alpha', warning: null, reason: null},
+        [s2.item.uuid]: {fingerprint: '["Item","spell","alpha","2014",1,"abj",null]', nameFingerprint: null, key: 'spell:2014:alpha', warning: null, reason: null},
+        [f1.item.uuid]: {fingerprint: '["identity-v2","Item","feat","feat-1","2014",{"category":"feat","subtype":"","baseItem":"","owners":[],"level":null,"prerequisites":[],"requirements":""},null]', nameFingerprint: null, key: 'feat-key', warning: null, reason: null},
+        [f2.item.uuid]: {fingerprint: '["identity-v2","Item","feat","feat-1","2014",{"category":"feat","subtype":"","baseItem":"","owners":[],"level":null,"prerequisites":[],"requirements":""},null]', nameFingerprint: null, key: 'feat-key', warning: null, reason: null}
+      },
+      groups: {
+        'spell:2014:alpha': {kind: 'spell', context: null, rules: '2014', level: 1, school: 'abj', risk: null, reason: 'identifier', members: [s1.item.uuid, s2.item.uuid]},
+        'feat-key': {kind: 'feat', context: {category: 'feat', subtype: '', baseItem: '', owners: [], level: null, prerequisites: [], requirements: ''}, rules: '2014', risk: null, reason: 'item-identity', members: [f1.item.uuid, f2.item.uuid]}
+      }
+    }
+  };
+  const svc = new CatalogService({
+    index: () => ({status: 'ready', results: rows}),
+    environment: () => env,
+    load: () => legacySaved,
+    save: async () => {}
+  });
+  const view = svc.read();
+  assert.equal(view.groups.size, 2);
+  assert.equal(view.entries.get(s1.item.uuid).key, 'spell:2014:alpha');
+  assert.equal(view.entries.get(f1.item.uuid).key, 'feat-key');
+  assert.equal(view.entries.get(s1.item.uuid).warning, null);
+
+  // Mutating an item immediately invalidates legacy raw-JSON fingerprint match.
+  s1.item.system.level = 3;
+  svc.invalidate('index', ['identity']);
+  assert.equal(svc.getMember(s1.item.uuid).warning, 'identity');
+  assert.equal(svc.getMember(s1.item.uuid).key, null);
+});
+
+test('lazy nameEvidence skips normal reads and planAliases handles single-to-multi candidate promotion accurately', () => {
+  const s1 = spell('s1', {name: '火球术', originalName: 'Fireball', system: {identifier: 'fireball', source: {book: 'PHB', rules: '2014'}, level: 3, school: 'evo'}});
+  const s2 = spell('s2', {name: '火球术', originalName: 'Fireball', system: {identifier: 'fireball-alt', source: {book: 'PHB', rules: '2014'}, level: 3, school: 'abj'}});
+  const env = groupingFixture().environment;
+  const described = describeGroupingIndex([s1, s2], env);
+  assert.equal(described.get(s1.item.uuid).nameEvidence, null);
+
+  const svc = new CatalogService({index: () => ({status: 'ready', results: [s1, s2]}), environment: () => env, load: () => null, save: async () => {}});
+  svc.read();
+  assert.equal(svc.metadataCache.described.get(s1.item.uuid).nameEvidence, null);
+  const nr = svc.readNameReview();
+  assert.equal(nr.count, 1);
+  assert.ok(Array.isArray(svc.metadataCache.described.get(s1.item.uuid).nameEvidence));
+
+  const lookupNames = new Set(['Fireball', 'Light', 'Radiance']);
+  const groups = new Map([
+    ['g:single', [{displayName: '单一法术', originalName: 'Light', source: 'Compendium.p.p.Item.1', type: 'spell', rules: '2014', lookupNames: []}]],
+    ['g:conflict', [{displayName: '光亮冲突', originalName: 'Light', source: 'Compendium.p.p.Item.2', type: 'spell', rules: '2014', lookupNames: []}]],
+    ['g:null', [{displayName: '纯中无原名', originalName: undefined, source: 'Compendium.p.p.Item.3', type: 'spell', rules: '2014', lookupNames: []}]]
+  ]);
+  const pairs = [
+    {translatedName: '光亮冲突', englishName: 'Radiance', source: 'p#2', type: 'spell', rules: '2014'},
+    {translatedName: '无英名', englishName: null, source: 'p#3', type: 'spell', rules: '2014'}
+  ];
+  const plan = planAliases({pairs, lookupNames, groups});
+  assert.equal(plan.aliases.get('单一法术'), 'Light');
+  assert.equal(plan.aliases.has('光亮冲突'), false);
+  assert.equal(plan.report.clusterErrors.length, 1);
+  assert.equal(plan.report.conflicts.some(c => c.displayName === '无英名' && c.reason === 'unknown-original'), true);
+  assert.equal(plan.report.unsupported, 1);
 });

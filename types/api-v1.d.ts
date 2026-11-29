@@ -402,6 +402,32 @@ export interface ReviewState {
   operation?: string;
 }
 
+export interface CompactSnapshotV2 {
+  version: 1;
+  ruleVersion: number;
+  createdAt?: number;
+  includeRisk?: boolean;
+  p: string[];
+  r: unknown[][][];
+  g: unknown[][];
+  d: ReviewDecision[];
+}
+
+export interface PersistedReviewStateV2 {
+  schemaVersion: 2;
+  revision: number;
+  active: CompactSnapshotV2 | null;
+  previous: {
+    active: CompactSnapshotV2 | null;
+    sameActive?: boolean;
+    excluded: string[];
+  } | null;
+  excluded: string[];
+  publisherId?: string;
+  publishedAt?: number;
+  operation?: string;
+}
+
 export interface RuleEvidenceResult {
   uuid: string;
   status: 'ready' | 'unavailable';

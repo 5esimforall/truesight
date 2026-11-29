@@ -76,6 +76,22 @@ export function nameEvidence(item, indexed, original, identifier) {
   return evidence;
 }
 
+export function entryNameEvidence(entry) {
+  if (entry.nameEvidence) return entry.nameEvidence;
+  const item = entry.result.item;
+  const indexed = entry._indexed ?? item;
+  const orig = entry._originalName ?? '';
+  const ev = nameEvidence(item, entry._suppliedName ? {...indexed, originalName: orig} : indexed, orig, entry.id);
+  entry.nameEvidence = ev;
+  return ev;
+}
+
+function keyOf(keys, id) {
+  const v = keys.get(id);
+  if (v === undefined || v === null || typeof v === 'string') return v ?? null;
+  return v.key ?? null;
+}
+
 export function comparisonFields(entry) {
   const system = entry.system, context = entry.context;
   return {
@@ -99,7 +115,7 @@ export function comparisonFields(entry) {
 // Bind decisions to their complete inputs, including missing/conflicting raw
 // context. Changing those inputs reopens review; renaming case/spacing does not.
 export function decisionEvidence(entry) {
-  return json([entry.fingerprint,comparisonFields(entry),unique(entry.nameEvidence.map(e=>e.key)),entry.system.source??null]);
+  return json([entry.fingerprint,comparisonFields(entry),unique(entryNameEvidence(entry).map(e=>e.key)),entry.system.source??null]);
 }
 export function decisionCurrent(decision, described) {
   return decision.members.every(id=>described.has(id)&&decision.evidence[id]===decisionEvidence(described.get(id)));
@@ -111,7 +127,8 @@ const ruleKinds=new Set(['spell','feat','class','subclass','race','background','
 const domainOf=e=>e.documentType!=='Item'?e.documentType:ruleKinds.has(e.type)?e.type:physical.has(e.type)?'physical':null;
 
 export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
-  if(keys.get(a.uuid)&&keys.get(a.uuid)===keys.get(b.uuid))return {status:'grouped',basis:'reviewed-group'};
+  const ka=keyOf(keys,a.uuid);
+  if(ka&&ka===keyOf(keys,b.uuid))return {status:'grouped',basis:'reviewed-group'};
   const explicit=decisions.find(d=>d.kind==='different'&&separatedBy(d,a.uuid,b.uuid));
   if(explicit)return {status:'separate',basis:'user',reason:explicit.reason};
   // Conflicting source evidence cannot prove a generation boundary. Unknown
@@ -161,10 +178,11 @@ function relationshipCells(members,described,keys,sides) {
   const cells=new Map();
   for(let i=0;i<members.length;i++) {
     const id=members[i], e=described.get(id), memberSides=sides.get(id);
+    const k=keyOf(keys,id);
     const typeWarn=e.warning==='unknown-type'||e.warning==='type-context';
     const signature=memberSides
-      ? json([keys.get(id)??id,e.rules,e.sourceConflict,e.documentType,e.type,typeWarn,memberSides])
-      : `${keys.get(id)??id}\0${e.rules}\0${e.sourceConflict}\0${e.documentType}\0${e.type}\0${typeWarn}`;
+      ? json([k??id,e.rules,e.sourceConflict,e.documentType,e.type,typeWarn,memberSides])
+      : `${k??id}\0${e.rules}\0${e.sourceConflict}\0${e.documentType}\0${e.type}\0${typeWarn}`;
     let cell=cells.get(signature);
     if(!cell){cell=[];cells.set(signature,cell);}
     cell.push(id);
@@ -179,16 +197,26 @@ export function buildNameSets(described, keys, decisions=[]) {
   const current=decisions.length?decisions.filter(d=>decisionCurrent(d,described)):[];
   const sides=current.length?buildDecisionSides(current):new Map();
   for(const entry of described.values()){
-    const evList=entry.nameEvidence;
+    const evList=entryNameEvidence(entry);
     for(let i=0;i<evList.length;i++){
       const key=evList[i].key;
-      let set=buckets.get(key);
-      if(!set){set=new Set();buckets.set(key,set);}
-      set.add(entry.uuid);
+      const existing=buckets.get(key);
+      if(existing===undefined){
+        buckets.set(key,entry.uuid);
+      }else if(typeof existing==='string'){
+        if(existing!==entry.uuid){
+          const set=new Set();
+          set.add(existing);
+          set.add(entry.uuid);
+          buckets.set(key,set);
+        }
+      }else{
+        existing.add(entry.uuid);
+      }
     }
   }
   for(const [name,ids] of buckets) {
-    if(ids.size<2)continue;
+    if(typeof ids==='string'||ids.size<2)continue;
     const members=[...ids].sort();
     const signature=members.some(id=>id.includes('\0'))?JSON.stringify(members):members.join('\0');
     const existingSet=sets.get(signature);
@@ -208,9 +236,9 @@ export function buildNameSets(described, keys, decisions=[]) {
     const units=new Map();
     let groupCount=0;
     for(let i=0;i<members.length;i++){
-      const id=members[i], key=keys.get(id)??id;
-      let list=units.get(key);
-      if(!list){list=[];units.set(key,list);if(keys.get(id))groupCount++;}
+      const id=members[i], entryKey=keyOf(keys,id), unitKey=entryKey??id;
+      let list=units.get(unitKey);
+      if(!list){list=[];units.set(unitKey,list);if(entryKey)groupCount++;}
       list.push(id);
     }
     const entries=new Array(members.length), fields=new Array(members.length);
@@ -236,7 +264,7 @@ export function buildNameSets(described, keys, decisions=[]) {
       }
     }
     const groups=[];
-    for(const [, unitIds] of units) groups.push({key:keys.get(unitIds[0])??null,members:unitIds});
+    for(const [, unitIds] of units) groups.push({key:keyOf(keys,unitIds[0]),members:unitIds});
     sets.set(signature,{differences,warnings:[...warningsSet].sort(),key:name,name:entries[0].names[0],members,matches:[name],
       groups,entryCount:members.length,groupCount});
   }

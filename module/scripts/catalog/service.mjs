@@ -1,9 +1,11 @@
 import {describeGroupingIndexWithOwners, updateDescribedGroupingIndex, buildDescribedGroupingCatalog, calculateDescribedGrouping, canonicalUuid, groupingDiff, GROUP_RULE_VERSION} from './identity.mjs';
 import {prepareSourceEnvironment} from './source-resolution.mjs';
 import {emptyReview, readReview, mergeReviewSnapshot, clonePlain, cloneSnapshot, cloneReviewState, snapshotsEqual, reviewStatesEqual} from './state.mjs';
-import {buildNameSets, nameSetPairs, decisionEvidence, decisionCurrent, comparePair, compareRelationship, applyNameDecisions, comparisonFields} from './name-review.mjs';
+import {buildNameSets, nameSetPairs, decisionEvidence, decisionCurrent, comparePair, compareRelationship, applyNameDecisions, comparisonFields, entryNameEvidence} from './name-review.mjs';
 import {readRuleEvidence} from './rule-evidence.mjs';
 import {ALL_CHANGES, affects} from '../changes.mjs';
+
+const PHYSICAL_ITEM_TYPES = new Set(['weapon', 'equipment', 'consumable', 'tool', 'loot', 'container', 'backpack']);
 
 function clonePublicationRecord(r) {
   return {
@@ -114,6 +116,34 @@ function cloneContext(c) {
     }
   }
   return out;
+}
+
+function cloneEntryContext(entry) {
+  const c = entry.context;
+  if (c === null) return null;
+  if (!entry.externalContext && entry.groupReason !== 'origin' && entry.documentType === 'Item') {
+    const type = entry.type;
+    if (PHYSICAL_ITEM_TYPES.has(type)) {
+      return {category: c.category, subtype: c.subtype, baseItem: c.baseItem, rarity: c.rarity, magicalBonus: c.magicalBonus};
+    }
+    if (type === 'subclass') {
+      return {category: c.category, subtype: c.subtype, baseItem: c.baseItem, classIdentifier: c.classIdentifier};
+    }
+    if (type === 'feat') {
+      const srcOwners = c.owners;
+      const owners = new Array(srcOwners.length);
+      for (let i = 0; i < srcOwners.length; i++) {
+        const o = srcOwners[i];
+        owners[i] = {type: o.type, identifier: o.identifier, classIdentifier: o.classIdentifier};
+      }
+      return {
+        category: c.category, subtype: c.subtype, baseItem: c.baseItem,
+        owners, level: c.level, prerequisites: c.prerequisites.slice(), requirements: c.requirements
+      };
+    }
+    return {category: c.category, subtype: c.subtype, baseItem: c.baseItem};
+  }
+  return cloneContext(c);
 }
 
 function cloneNameSetSummary(set) {
@@ -375,7 +405,7 @@ export class CatalogService {
         srd: entry.srd,
         reason: entry.effectiveReason !== undefined ? entry.effectiveReason : (group?.reason ?? entry.reason),
         evidence: {identifier: entry.id, level: entry.level, school: entry.school,
-          context: entry.context === null ? null : cloneContext(entry.context),
+          context: cloneEntryContext(entry),
           source: cloneSource(entry.source),
           provider: entry.trace ? clonePlain(entry.trace) : null}
       });
@@ -440,14 +470,12 @@ export class CatalogService {
     const preview=previewId==null?null:this.previews.get(previewId);
     if(previewId!=null&&(!preview||preview.revision!==this.state.revision))throw new CatalogError('preview-stale');
     const snapshot=preview?.snapshot??this.state.active;
-    const data=preview?buildDescribedGroupingCatalog(current.described,snapshot,{excluded:preview.exclusion?.excluded??this.state.excluded}):current.data;
     const cache=this.nameReviewCache;
     if(!cache||cache.described!==current.described||cache.snapshot!==snapshot||cache.generation!==this.generation||cache.previewId!==previewId) {
-      const keys = new Map();
-      for (const [id, entry] of data.entries) keys.set(id, entry.key);
+      const data=preview?buildDescribedGroupingCatalog(current.described,snapshot,{excluded:preview.exclusion?.excluded??this.state.excluded}):current.data;
       const decisions = snapshot?.decisions ?? [];
-      this.nameReviewCache={described:current.described,snapshot,generation:this.generation,previewId,keys,decisions,
-        sets:buildNameSets(current.described,keys,decisions)};
+      this.nameReviewCache={described:current.described,snapshot,generation:this.generation,previewId,keys:data.entries,decisions,
+        sets:buildNameSets(current.described,data.entries,decisions)};
     }
     return {...current,keys:this.nameReviewCache.keys,decisions:this.nameReviewCache.decisions,sets:this.nameReviewCache.sets};
   }
@@ -472,7 +500,7 @@ export class CatalogService {
     for (let i = 0; i < set.members.length; i++) {
       const id = set.members[i];
       const e = described.get(id);
-      evidence[id] = {names: clonePlain(e.nameEvidence), fields: comparisonFields(e), warning: e.warning};
+      evidence[id] = {names: clonePlain(entryNameEvidence(e)), fields: comparisonFields(e), warning: e.warning};
     }
     return {...cloneNameSetSummary(set), ...clonePlain(nameSetPairs(set,described,keys,decisions,{offset,limit})), evidence};
   }
@@ -519,7 +547,7 @@ export class CatalogService {
       ||typeof request.reason!=='string'||!request.reason.trim()||request.reason.length>1000)throw new CatalogError('invalid-decision');
     const {described,data}=this.current({fresh});
     const left=described.get(request.left),right=described.get(request.right);
-    if(!left||!right||!left.nameEvidence.some(a=>right.nameEvidence.some(b=>a.key===b.key)))throw new CatalogError('name-set-unavailable');
+    if(!left||!right||!entryNameEvidence(left).some(a=>entryNameEvidence(right).some(b=>a.key===b.key)))throw new CatalogError('name-set-unavailable');
     if(data.entries.get(left.uuid).key&&data.entries.get(left.uuid).key===data.entries.get(right.uuid).key)throw new CatalogError('already-grouped');
     const decisions=(this.state.active?.decisions??[]).filter(d=>decisionCurrent(d,described));
     const expand=id=>{

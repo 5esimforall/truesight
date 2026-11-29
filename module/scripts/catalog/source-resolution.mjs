@@ -21,7 +21,13 @@ const PACK_TUPLE_CACHE_LIMIT = 2048;
 const WORLD_TUPLE_CACHE_LIMIT = 4096;
 
 /** @param {unknown} value */
-const text = value => typeof value === "string" ? value.trim() : "";
+const text = value => {
+  if (typeof value !== "string") return "";
+  const len = value.length;
+  if (len === 0) return "";
+  const c0 = value.charCodeAt(0), cLast = value.charCodeAt(len - 1);
+  return c0 > 32 && c0 < 127 && cLast > 32 && cLast < 127 ? value : value.trim();
+};
 /** @template T @param {T[]} values */
 const unique = values => values.length <= 1 ? [...values] : [...new Set(values)];
 /** @param {readonly ParsedCitation[]} citations */
@@ -94,6 +100,9 @@ function singleSourceBook(pkg) {
  *   isSrdPack: boolean;
  *   catalogVersion: number;
  *   tupleCache: Map<string, IdentifiedSource>;
+ *   fast14: Map<string, IdentifiedSource>;
+ *   fast24: Map<string, IdentifiedSource>;
+ *   fastNull: Map<string, IdentifiedSource>;
  * }} PackSourceMeta
  */
 
@@ -127,7 +136,8 @@ export function getPackSourceMeta(packId, prepared) {
   const meta = {
     pack, packLocation, packageName, packBook, packageBook,
     packCitations, pkgCitations, fallbackKnown, isSrdPack,
-    catalogVersion, tupleCache: new Map()
+    catalogVersion, tupleCache: new Map(),
+    fast14: new Map(), fast24: new Map(), fastNull: new Map()
   };
   cache?.set(packId, meta);
   return meta;
@@ -226,11 +236,16 @@ export function identifySource(item, environment = {}) {
   let tupleLimit = 0;
   if (catalog instanceof PublicationCatalog) {
     if (!external && packMeta) {
-      tupleMap = packMeta.tupleCache;
       tupleLimit = PACK_TUPLE_CACHE_LIMIT;
-      tupleKey = packMeta.packLocation
-        ? (custom || page ? `${book}\0${custom}\0${rules ?? ""}\0${page}` : `${book}\0${rules ?? ""}`)
-        : `${book}\0${custom}\0${rules ?? ""}\0${page}\0${text(item.packageName)}`;
+      if (packMeta.packLocation && !custom && !page) {
+        tupleMap = rules === "2014" ? packMeta.fast14 : rules === "2024" ? packMeta.fast24 : packMeta.fastNull;
+        tupleKey = book;
+      } else {
+        tupleMap = packMeta.tupleCache;
+        tupleKey = packMeta.packLocation
+          ? `${book}\0${custom}\0${rules ?? ""}\0${page}`
+          : `${book}\0${custom}\0${rules ?? ""}\0${page}\0${text(item.packageName)}`;
+      }
     } else if (!packId && prepared.sourceTupleCache) {
       const tupleCache = prepared.sourceTupleCache;
       if (tupleCache.version !== catalog._version) {

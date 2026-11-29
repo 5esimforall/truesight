@@ -33,6 +33,8 @@ const fold = name => {
 const slug = value => fold(value).replace(/’/g, "'").replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
 /** @typedef {string | Set<string>} SourceSet */
+/** @typedef {{ target: string | null; sources: SourceSet }} SingleCandidate */
+/** @typedef {SingleCandidate | Map<string | null, SourceSet>} CandidateCollection */
 
 // Split only a complete English side, never search for known spell names as substrings.
 /** @param {string} name */
@@ -64,70 +66,136 @@ function record(map, key, value) {
   set.add(value);
 }
 /**
- * @template K
- * @param {Map<K, SourceSet>} map
- * @param {K} key
+ * @param {SourceSet} sources
  * @param {string} value
+ * @returns {SourceSet}
  */
-function recordSource(map, key, value) {
-  const existing = map.get(key);
-  if (existing === undefined) {
-    map.set(key, value);
-  } else if (typeof existing === 'string') {
-    if (existing !== value) {
-      const set = new Set();
-      set.add(existing);
-      set.add(value);
-      map.set(key, set);
-    }
-  } else {
-    existing.add(value);
+function addToSourceSet(sources, value) {
+  if (typeof sources === 'string') {
+    if (sources === value) return sources;
+    /** @type {Set<string>} */
+    const set = new Set();
+    set.add(sources);
+    set.add(value);
+    return set;
   }
+  sources.add(value);
+  return sources;
 }
+
 /**
- * @template K
- * @param {Map<K, SourceSet>} into
- * @param {Map<K, SourceSet> | null | undefined} from
+ * @param {SourceSet} dest
+ * @param {SourceSet} src
+ * @returns {SourceSet}
  */
-function mergeSources(into, from) {
-  if (!from) return;
-  for (const [name, sources] of from) {
-    const dest = into.get(name);
-    if (typeof sources === 'string') {
-      if (dest === undefined) {
-        into.set(name, sources);
-      } else if (typeof dest === 'string') {
-        if (dest !== sources) {
-          const set = new Set();
-          set.add(dest);
-          set.add(sources);
-          into.set(name, set);
-        }
-      } else {
-        dest.add(sources);
+function mergeSourceSets(dest, src) {
+  if (typeof src === 'string') return addToSourceSet(dest, src);
+  if (typeof dest === 'string') {
+    const set = new Set(src);
+    set.add(dest);
+    return set;
+  }
+  for (const s of src) dest.add(s);
+  return dest;
+}
+
+/**
+ * @param {SourceSet} src
+ * @returns {SourceSet}
+ */
+const cloneSourceSet = src => typeof src === 'string' ? src : new Set(src);
+
+/**
+ * @param {CandidateCollection | null | undefined} col
+ * @param {string | null} target
+ * @param {string} source
+ * @returns {CandidateCollection}
+ */
+function addCandidate(col, target, source) {
+  if (!col) return {target, sources: source};
+  if (!(col instanceof Map)) {
+    if (col.target === target) {
+      col.sources = addToSourceSet(col.sources, source);
+      return col;
+    }
+    /** @type {Map<string | null, SourceSet>} */
+    const map = new Map();
+    map.set(col.target, col.sources);
+    map.set(target, source);
+    return map;
+  }
+  const existing = col.get(target);
+  col.set(target, existing === undefined ? source : addToSourceSet(existing, source));
+  return col;
+}
+
+/**
+ * @param {CandidateCollection | null | undefined} into
+ * @param {CandidateCollection | null | undefined} from
+ * @returns {CandidateCollection | null}
+ */
+function mergeCandidateCollections(into, from) {
+  if (!from) return into ?? null;
+  if (!into) {
+    if (!(from instanceof Map)) return {target: from.target, sources: cloneSourceSet(from.sources)};
+    /** @type {Map<string | null, SourceSet>} */
+    const copy = new Map();
+    for (const [k, v] of from) copy.set(k, cloneSourceSet(v));
+    return copy;
+  }
+  if (!(from instanceof Map)) {
+    const clonedSrc = cloneSourceSet(from.sources);
+    if (!(into instanceof Map)) {
+      if (into.target === from.target) {
+        into.sources = mergeSourceSets(into.sources, clonedSrc);
+        return into;
       }
-    } else if (dest === undefined) {
-      into.set(name, new Set(sources));
-    } else if (typeof dest === 'string') {
-      const set = new Set(sources);
-      set.add(dest);
-      into.set(name, set);
-    } else {
-      for (const source of sources) dest.add(source);
+      /** @type {Map<string | null, SourceSet>} */
+      const map = new Map();
+      map.set(into.target, into.sources);
+      map.set(from.target, clonedSrc);
+      return map;
     }
+    const dest = into.get(from.target);
+    into.set(from.target, dest === undefined ? clonedSrc : mergeSourceSets(dest, clonedSrc));
+    return into;
   }
+  /** @type {Map<string | null, SourceSet>} */
+  let map;
+  if (into instanceof Map) {
+    map = into;
+  } else {
+    map = new Map();
+    map.set(into.target, into.sources);
+  }
+  for (const [name, srcSet] of from) {
+    const dest = map.get(name);
+    map.set(name, dest === undefined ? cloneSourceSet(srcSet) : mergeSourceSets(dest, srcSet));
+  }
+  return map;
 }
+
 /**
- * @param {Map<string | null, SourceSet>} candidates
+ * @param {CandidateCollection | null | undefined} candidates
  * @returns {AliasCandidateDescription[]}
  */
-function describe(candidates) {
+function describeCandidates(candidates) {
+  if (!candidates) return [];
+  if (!(candidates instanceof Map)) {
+    return [{
+      englishName: candidates.target,
+      sources: typeof candidates.sources === 'string' ? [candidates.sources] : [...candidates.sources].sort()
+    }];
+  }
   return Array.from(candidates, ([englishName, sources]) => ({
     englishName,
     sources: typeof sources === 'string' ? [sources] : [...sources].sort()
   }))
     .sort((a, b) => String(a.englishName).localeCompare(String(b.englishName)));
 }
+
+/** @param {CandidateCollection | null | undefined} col @returns {boolean} */
+const isConflictingCandidates = col => col instanceof Map ? (col.size > 1 || col.has(null)) : col ? col.target === null : false;
 
 /**
  * @param {PlanAliasesInput} input
@@ -144,6 +212,7 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
   const bilingualCache = new Map();
   /** @param {string} name */
   const folded = name => {
+    if (PRINTABLE_ASCII.test(name)) return fold(name);
     let cached = foldCache.get(name);
     if (cached === undefined) {
       cached = fold(name);
@@ -206,42 +275,7 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
     const raw = Object.hasOwn(existingAliases, name) ? existingAliases[name] : name;
     return typeof raw === 'string' ? raw : null;
   }
-  /**
-   * @param {Map<string | null, SourceSet>} candidates
-   * @param {string | null | (string | null)[] | undefined} resolved
-   * @param {string} source
-   */
-  function recordResolved(candidates, resolved, source) {
-    if (resolved === undefined) return;
-    if (Array.isArray(resolved)) {
-      for (let i = 0; i < resolved.length; i++) recordSource(candidates, resolved[i], source);
-    } else {
-      recordSource(candidates, resolved, source);
-    }
-  }
-  /**
-   * @param {Set<string | null>} set
-   * @param {string | null | (string | null)[] | undefined} resolved
-   */
-  function addResolvedTargets(set, resolved) {
-    if (resolved === undefined) return;
-    if (Array.isArray(resolved)) {
-      for (let i = 0; i < resolved.length; i++) set.add(resolved[i]);
-    } else {
-      set.add(resolved);
-    }
-  }
-  /**
-   * @param {Map<string | null, SourceSet>} candidates
-   * @param {unknown} name
-   * @param {string} source
-   */
-  function recordEmbedded(candidates, name, source) {
-    if (!english(name)) return;
-    const matched = embeddedByFold.get(folded(name));
-    if (matched) for (let i = 0; i < matched.length; i++) recordSource(candidates, matched[i], source);
-  }
-  /** @type {Map<string, Map<string | null, SourceSet>>} */
+  /** @type {Map<string, CandidateCollection | null>} */
   const evidence = new Map();
   /** @type {Map<string, Set<string>>} */
   const identifiers = new Map();
@@ -249,20 +283,50 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
   const groupTargets = new Map();
   /** @type {Map<string, Set<string | null>>} */
   const disambiguationCandidates = new Map();
+
   /** @param {string} displayName */
-  function forName(displayName) {
-    let entry = evidence.get(displayName);
-    if (!entry) { entry = new Map(); evidence.set(displayName, entry); }
-    return entry;
+  function ensureEvidence(displayName) {
+    if (!evidence.has(displayName)) evidence.set(displayName, null);
   }
+  /**
+   * @param {string} displayName
+   * @param {string | null} target
+   * @param {string} source
+   */
+  function addEvidence(displayName, target, source) {
+    evidence.set(displayName, addCandidate(evidence.get(displayName), target, source));
+  }
+  /**
+   * @param {string} displayName
+   * @param {string | null | (string | null)[] | undefined} resolved
+   * @param {string} source
+   */
+  function addResolvedEvidence(displayName, resolved, source) {
+    if (resolved === undefined) return;
+    if (Array.isArray(resolved)) {
+      let cur = evidence.get(displayName) ?? null;
+      for (let i = 0; i < resolved.length; i++) cur = addCandidate(cur, resolved[i], source);
+      evidence.set(displayName, cur);
+    } else {
+      evidence.set(displayName, addCandidate(evidence.get(displayName), resolved, source));
+    }
+  }
+  /**
+   * @param {string} displayName
+   * @param {CandidateCollection | null | undefined} from
+   */
+  function mergeIntoEvidence(displayName, from) {
+    if (!from) { ensureEvidence(displayName); return; }
+    evidence.set(displayName, mergeCandidateCollections(evidence.get(displayName), from));
+  }
+
   for (let i = 0; i < pairs.length; i++) {
     const pair = pairs[i];
     if (scope && !matchesScope(pair)) continue;
     const {translatedName, englishName, source, identifier} = pair;
-    const candidates = forName(translatedName);
-    if (!englishName) { recordSource(candidates, null, source); continue; }
+    if (!englishName) { addEvidence(translatedName, null, source); continue; }
     const resolved = resolveTargets(englishName);
-    recordResolved(candidates, resolved, source);
+    addResolvedEvidence(translatedName, resolved, source);
     const id = validIdentifier(identifier);
     if (id && resolved !== undefined) {
       if (Array.isArray(resolved)) {
@@ -272,44 +336,72 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
       }
     }
     const parts = getBilingual(translatedName);
-    if (!parts) recordResolved(forName(translatedName + ' ' + englishName), resolved, source);
+    if (!parts) addResolvedEvidence(translatedName + ' ' + englishName, resolved, source);
     else {
-      recordEmbedded(candidates, parts.english, source);
-      if (folded(parts.english) === folded(englishName)) recordResolved(forName(parts.chinese), resolved, source);
+      if (english(parts.english)) {
+        const matched = embeddedByFold.get(folded(parts.english));
+        if (matched) addResolvedEvidence(translatedName, matched, source);
+      }
+      if (folded(parts.english) === folded(englishName)) addResolvedEvidence(parts.chinese, resolved, source);
     }
   }
 
   // Collect from independent sources first. One cluster must never use another
   // cluster's guesses as input. Names remain exact keys in CPR's global table.
-  /** @typedef {{ group: string, members: readonly NameEvidenceEntry[], candidates: Map<string | null, SourceSet>, displays: Set<string> }} GroupPlan */
+  /** @typedef {{ group: string, members: readonly NameEvidenceEntry[], candidates: CandidateCollection | null, displays: Set<string> }} GroupPlan */
   /** @type {GroupPlan[]} */
   const plans = [];
   for (const [group, rawMembers] of groups) {
     const members = scope ? rawMembers.filter(matchesScope) : rawMembers;
     if (!members.length) continue;
-    /** @type {Map<string | null, SourceSet>} */
-    const candidates = new Map();
-    /** @type {Set<string | null> | null} */
-    let directCandidates = null;
+    /** @type {CandidateCollection | null} */
+    let candidates = null;
+    /** @type {string | null | undefined} */
+    let groupDirectTarget;
+    let groupDirectConflict = Boolean(false);
     /** @type {Set<string>} */
     const displays = new Set();
-    /**
-     * @param {Set<string | null>} memberDirect
-     * @param {unknown} name
-     * @param {string} source
-     */
-    const recordBoth = (memberDirect, name, source) => {
-      const resolved = resolveTargets(name);
-      if (resolved === undefined) return;
-      recordResolved(candidates, resolved, source);
-      addResolvedTargets(memberDirect, resolved);
+    /** @param {string | null} target */
+    const trackGroupTarget = target => {
+      if (groupDirectConflict) return;
+      if (target === null) groupDirectConflict = true;
+      else if (groupDirectTarget === undefined) groupDirectTarget = target;
+      else if (groupDirectTarget !== target) groupDirectConflict = true;
     };
     for (let i = 0; i < members.length; i++) {
       const {displayName, originalName, source, lookupNames: memberLookupNames, identifier} = members[i];
-      /** @type {Set<string | null>} */
-      const memberDirect = new Set();
+      /** @type {string | null | undefined} */
+      let directTarget;
+      /** @type {Set<string | null> | null} */
+      let directSet = /** @type {Set<string | null> | null} */ (null);
+      /** @param {string | null} val */
+      const addDirect = val => {
+        trackGroupTarget(val);
+        if (directSet) directSet.add(val);
+        else if (directTarget === undefined) directTarget = val;
+        else if (directTarget !== val) {
+          directSet = new Set();
+          directSet.add(directTarget);
+          directSet.add(val);
+        }
+      };
+      /** @param {unknown} name */
+      const recordBoth = name => {
+        const resolved = resolveTargets(name);
+        if (resolved === undefined) return;
+        if (Array.isArray(resolved)) {
+          for (let j = 0; j < resolved.length; j++) {
+            candidates = addCandidate(candidates, resolved[j], source);
+            addDirect(resolved[j]);
+          }
+        } else {
+          candidates = addCandidate(candidates, resolved, source);
+          addDirect(resolved);
+        }
+      };
       if (han.test(displayName)) displays.add(displayName);
-      mergeSources(candidates, evidence.get(displayName));
+      const evForDisplay = evidence.get(displayName);
+      if (evForDisplay) candidates = mergeCandidateCollections(candidates, evForDisplay);
       const parts = getBilingual(displayName);
       if (parts) {
         const matched = english(parts.english) ? embeddedByFold.get(folded(parts.english)) : undefined;
@@ -318,8 +410,8 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
           const embeddedTargets = new Set();
           for (let j = 0; j < matched.length; j++) {
             const target = matched[j];
-            recordSource(candidates, target, source);
-            memberDirect.add(target);
+            candidates = addCandidate(candidates, target, source);
+            addDirect(target);
             embeddedTargets.add(target);
           }
           const translated = evidence.get(parts.chinese);
@@ -327,50 +419,54 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
           // but it must not contradict every known English original.
           if (translated) {
             let hasTranslatedNonNull = false, hasOverlap = false;
-            for (const name of translated.keys()) {
-              if (name !== null) {
+            if (!(translated instanceof Map)) {
+              if (translated.target !== null) {
                 hasTranslatedNonNull = true;
-                if (embeddedTargets.has(name)) { hasOverlap = true; break; }
+                hasOverlap = embeddedTargets.has(translated.target);
+              }
+            } else {
+              for (const name of translated.keys()) {
+                if (name !== null) {
+                  hasTranslatedNonNull = true;
+                  if (embeddedTargets.has(name)) { hasOverlap = true; break; }
+                }
               }
             }
             if (hasTranslatedNonNull && !hasOverlap) {
-              mergeSources(candidates, translated);
-              for (const name of translated.keys()) memberDirect.add(name);
+              candidates = mergeCandidateCollections(candidates, translated);
+              if (!(translated instanceof Map)) addDirect(translated.target);
+              else for (const name of translated.keys()) addDirect(name);
             }
           }
         }
       } else {
-        recordBoth(memberDirect, displayName, source);
+        recordBoth(displayName);
       }
-      recordBoth(memberDirect, originalName, source);
+      recordBoth(originalName);
       if (memberLookupNames?.length) {
-        for (let j = 0; j < memberLookupNames.length; j++) recordBoth(memberDirect, memberLookupNames[j], source);
+        for (let j = 0; j < memberLookupNames.length; j++) recordBoth(memberLookupNames[j]);
       }
       if (Object.hasOwn(existingAliases, displayName)) {
-        const target = existingAliases[displayName];
-        const normalizedTarget = typeof target === 'string' ? target : null;
-        const aliasSource = 'existingAliases#' + displayName;
-        recordSource(candidates, normalizedTarget, aliasSource);
-        memberDirect.add(normalizedTarget);
-      }
-      if (members.length === 1) directCandidates = memberDirect;
-      else if (memberDirect.size) {
-        if (!directCandidates) directCandidates = memberDirect;
-        else for (const target of memberDirect) directCandidates.add(target);
+        const rawTarget = existingAliases[displayName];
+        const normalizedTarget = typeof rawTarget === 'string' ? rawTarget : null;
+        candidates = addCandidate(candidates, normalizedTarget, 'existingAliases#' + displayName);
+        addDirect(normalizedTarget);
       }
       const id = validIdentifier(identifier);
-      if (id && memberDirect.size) {
-        for (const target of memberDirect) if (typeof target === 'string') record(identifiers, target, id);
+      if (id && directTarget !== undefined) {
+        const set = /** @type {Set<string | null> | null} */ (directSet);
+        if (set) {
+          for (const target of set) if (typeof target === 'string') record(identifiers, target, id);
+        } else if (typeof directTarget === 'string') {
+          record(identifiers, directTarget, id);
+        }
       }
     }
-    if (displays.size && directCandidates?.size === 1 && !directCandidates.has(null)) {
-      const target = directCandidates.values().next().value;
-      if (typeof target === 'string' && lookupNames.has(target)) {
-        const displaySet = new Set(displays);
-        for (let i = 0; i < members.length; i++) {
-          const uuid = canonicalUuid({uuid: members[i].source, documentType: 'Item'});
-          if (uuid) groupTargets.set(uuid, {target, displays: displaySet});
-        }
+    if (displays.size && !groupDirectConflict && typeof groupDirectTarget === 'string' && lookupNames.has(groupDirectTarget)) {
+      const displaySet = new Set(displays);
+      for (let i = 0; i < members.length; i++) {
+        const uuid = canonicalUuid({uuid: members[i].source, documentType: 'Item'});
+        if (uuid) groupTargets.set(uuid, {target: groupDirectTarget, displays: displaySet});
       }
     }
     plans.push({group, members, candidates, displays});
@@ -403,18 +499,26 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
   const report = {status: 'ready', planned: 0, existing: 0, unsupported: 0, conflicts: [], clusterErrors: []};
   /**
    * @param {GroupPlan[]} component
-   * @param {Map<string | null, SourceSet>} combined
+   * @param {CandidateCollection | null} combined
    * @param {Set<string>} displays
    */
   function finishComponent(component, combined, displays) {
-    if (combined.size > 1 || combined.has(null)) {
-      for (const name of displays) {
-        blocked.add(name);
-        for (const candidate of combined.keys()) record(disambiguationCandidates, name, candidate);
-      }
+    if (combined && isConflictingCandidates(combined)) {
       /** @type {string[]} */
       const originals = [];
-      for (const name of combined.keys()) if (name !== null) originals.push(name);
+      if (!(combined instanceof Map)) {
+        for (const name of displays) {
+          blocked.add(name);
+          record(disambiguationCandidates, name, combined.target);
+        }
+        if (combined.target !== null) originals.push(combined.target);
+      } else {
+        for (const name of displays) {
+          blocked.add(name);
+          for (const candidate of combined.keys()) record(disambiguationCandidates, name, candidate);
+        }
+        for (const name of combined.keys()) if (name !== null) originals.push(name);
+      }
       /** @type {AliasClusterError['reason']} */
       const reason = originals.filter(name => lookupNames.has(name)).length > 1 ? 'multiple-lookup-targets'
         : originals.length > 1 ? 'conflicting-originals' : 'unknown-original';
@@ -423,17 +527,17 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
         groups: component.length === 1 ? [component[0].group] : component.map(p => p.group).sort(),
         members: (component.length === 1 ? [...component[0].members] : component.flatMap(p => p.members))
           .sort((a, b) => a.source.localeCompare(b.source)),
-        candidates: describe(combined)
+        candidates: describeCandidates(combined)
       });
       return;
     }
     if (component.length === 1) {
-      for (const name of displays) mergeSources(forName(name), combined);
+      for (const name of displays) mergeIntoEvidence(name, combined);
       return;
     }
     for (let i = 0; i < component.length; i++) {
       const plan = component[i];
-      for (const name of plan.displays) mergeSources(forName(name), plan.candidates);
+      for (const name of plan.displays) mergeIntoEvidence(name, plan.candidates);
     }
   }
   for (let i = 0; i < plans.length; i++) {
@@ -449,13 +553,13 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
       continue;
     }
     const component = [seed];
-    /** @type {Map<string | null, SourceSet>} */
-    const combined = new Map();
+    /** @type {CandidateCollection | null} */
+    let combined = null;
     /** @type {Set<string>} */
     const displays = new Set();
     for (let j = 0; j < component.length; j++) {
       const plan = component[j];
-      mergeSources(combined, plan.candidates);
+      combined = mergeCandidateCollections(combined, plan.candidates);
       for (const name of plan.displays) {
         if (displays.has(name)) continue;
         displays.add(name);
@@ -474,15 +578,21 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
   }
   if (report.clusterErrors.length) report.status = 'cluster-conflict';
   for (const [displayName, candidates] of evidence) {
-    if (candidates.size > 1 || candidates.has(null)) {
-      for (const candidate of candidates.keys()) record(disambiguationCandidates, displayName, candidate);
-      report.conflicts.push({displayName, reason: candidates.has(null) ? 'unknown-original' : 'ambiguous-name',
-        candidates: describe(candidates)});
+    if (candidates && isConflictingCandidates(candidates)) {
+      if (!(candidates instanceof Map)) {
+        record(disambiguationCandidates, displayName, candidates.target);
+        report.conflicts.push({displayName, reason: 'unknown-original', candidates: describeCandidates(candidates)});
+      } else {
+        for (const candidate of candidates.keys()) record(disambiguationCandidates, displayName, candidate);
+        report.conflicts.push({displayName, reason: candidates.has(null) ? 'unknown-original' : 'ambiguous-name',
+          candidates: describeCandidates(candidates)});
+      }
       continue;
     }
     if (blocked.has(displayName)) continue;
     if (displayName in existingAliases || lookupNames.has(displayName)) { report.existing++; continue; }
-    const lookupName = candidates.keys().next().value;
+    if (!candidates) { report.unsupported++; continue; }
+    const lookupName = !(candidates instanceof Map) ? candidates.target : candidates.keys().next().value;
     if (typeof lookupName !== 'string' || !lookupNames.has(lookupName)) { report.unsupported++; continue; }
     aliases.set(displayName, lookupName);
     report.planned++;
