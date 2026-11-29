@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
-import {validSnapshot} from '../module/scripts/catalog/state.mjs';
+import {validSnapshot, readReview, snapshotsEqual} from '../module/scripts/catalog/state.mjs';
+import {describeGroupingIndex, calculateDescribedGrouping} from '../module/scripts/catalog/identity.mjs';
+import {buildPublicationCatalog, parseCitations} from '../module/scripts/catalog/publications.mjs';
+import {prepareSourceEnvironment, identifySource} from '../module/scripts/catalog/source-resolution.mjs';
 import {connectCatalog, catalog} from '../module/scripts/catalog/api.mjs';
 import {loadGrouping, itemGroups} from '../module/scripts/names/groups.mjs';
 import {createRuntime, permitted} from '../module/scripts/runtime.mjs';
@@ -578,4 +581,220 @@ test('creating/deleting monsters, non-item documents, and folder moves skip name
   });
   const corpus = await core.loadCorpus();
   assert.deepEqual(corpus.localItems.map(item => item.uuid).sort(), ['Actor.npcClassed.Item.i2', 'Actor.pc1.Item.i1', 'Item.w1']);
+});
+
+test('sameActive undo compression handles exclusions, no-ops, includeRisk transitions, and invalid payloads', async () => {
+  const f = fixture();
+  await f.apply();
+  const uuid = f.rows[0].item.uuid;
+  const fullSnap = structuredClone(f.saved.active);
+
+  // Exclude stores previous.sameActive: true with previous.active: null and reloads cleanly.
+  await f.service.apply(f.service.previewExclusion({uuid, excluded: true}).id);
+  assert.equal(f.saved.previous.sameActive, true);
+  assert.equal(f.saved.previous.active, null);
+  assert.deepEqual(f.saved.previous.excluded, []);
+  const reloadedAfterExclude = readReview(structuredClone(f.saved));
+  assert.equal(reloadedAfterExclude.previous.sameActive, true);
+  assert.equal(reloadedAfterExclude.previous.active, null);
+
+  await f.service.undo();
+  assert.deepEqual(f.service.state.excluded, []);
+  assert.deepEqual(f.service.state.active, fullSnap);
+
+  // Re-applying with identical includeRisk uses sameActive: true.
+  const sameRiskPreview = f.service.preview({includeRisk: true});
+  await f.service.apply(sameRiskPreview.id);
+  assert.equal(f.saved.previous.sameActive, true);
+  assert.equal(f.saved.previous.active, null);
+  await f.service.undo();
+  assert.equal(snapshotsEqual(f.service.state.active, fullSnap), true);
+  assert.deepEqual(f.service.state.active.groups, fullSnap.groups);
+  assert.deepEqual(f.service.state.active.records, fullSnap.records);
+
+  // Changing includeRisk on identical group membership must preserve previous.includeRisk via full active snapshot.
+  const noRiskRows = [spell('nr1'), spell('nr2')];
+  const noRiskEnv = groupingFixture().environment;
+  let noRiskSaved = null;
+  const riskSvc = new CatalogService({
+    index: () => ({status: 'ready', results: noRiskRows}),
+    environment: () => noRiskEnv,
+    load: () => noRiskSaved,
+    save: async value => { noRiskSaved = value; }
+  });
+  await riskSvc.apply(riskSvc.preview({includeRisk: false}).id);
+  assert.equal(riskSvc.getStatus().includeRisk, false);
+  await riskSvc.apply(riskSvc.preview({includeRisk: true}).id);
+  assert.equal(riskSvc.getStatus().includeRisk, true);
+  assert.notEqual(noRiskSaved.previous.sameActive, true);
+  assert.equal(noRiskSaved.previous.active.includeRisk, false);
+  await riskSvc.undo();
+  assert.equal(riskSvc.getStatus().includeRisk, false);
+
+  // Invalid sameActive combinations must fail readReview explicitly.
+  assert.throws(() => readReview({
+    schemaVersion: 1, revision: 2, active: fullSnap,
+    previous: {active: fullSnap, sameActive: true, excluded: []}, excluded: []
+  }), /Invalid undo state/);
+  assert.throws(() => readReview({
+    schemaVersion: 1, revision: 2, active: null,
+    previous: {active: null, sameActive: true, excluded: []}, excluded: []
+  }), /Invalid undo state/);
+  assert.throws(() => readReview({
+    schemaVersion: 1, revision: 2, active: fullSnap,
+    previous: {active: null, sameActive: 'yes', excluded: []}, excluded: []
+  }), /Invalid undo state/);
+});
+
+test('validSnapshot rejects orphan record keys, missing or duplicate members, and mismatched decision sets', () => {
+  const f = fixture();
+  const snap = f.service.preview({includeRisk: false}).groups.length
+    ? structuredClone(f.service.makeSnapshot({includeRisk: false}))
+    : null;
+  assert.ok(snap && validSnapshot(snap));
+
+  const groupKeys = Object.keys(snap.groups);
+  const firstKey = groupKeys[0];
+  const firstMembers = snap.groups[firstKey].members;
+
+  // Orphan record key pointing to nonexistent group.
+  const orphanKey = structuredClone(snap);
+  orphanKey.records[firstMembers[0]].key = 'missing-group-key';
+  assert.equal(validSnapshot(orphanKey), null);
+
+  // Group referencing missing record UUID.
+  const missingRec = structuredClone(snap);
+  delete missingRec.records[firstMembers[0]];
+  assert.equal(validSnapshot(missingRec), null);
+
+  // Duplicate member in a 2-member group.
+  const dup2 = structuredClone(snap);
+  dup2.groups[firstKey].members = [firstMembers[0], firstMembers[0]];
+  dup2.records[firstMembers[1]].key = null;
+  dup2.records[firstMembers[1]].reason = 'no-match';
+  assert.equal(validSnapshot(dup2), null);
+
+  // Duplicate member in a 3-member group.
+  const r3 = [spell('d3a'), spell('d3b'), spell('d3c')];
+  const d3Snap = calculateDescribedGrouping(describeGroupingIndex(r3, groupingFixture().environment));
+  const d3Key = Object.keys(d3Snap.groups)[0];
+  const dup3 = structuredClone(d3Snap);
+  dup3.groups[d3Key].members = [dup3.groups[d3Key].members[0], dup3.groups[d3Key].members[1], dup3.groups[d3Key].members[0]];
+  assert.equal(validSnapshot(dup3), null);
+
+  // Mismatched reviewed-name group vs same decision, and invalid different decision sides.
+  const left = f.rows[0].item.uuid, right = f.rows[1].item.uuid;
+  const fSame = fixture();
+  fSame.rows[1].item.system.school = 'evo';
+  const sameSnap = fSame.service.makeNameDecision({left, right, kind: 'same', reason: 'Confirmed same spell'});
+  assert.ok(validSnapshot(sameSnap));
+
+  const mismatchDecision = structuredClone(sameSnap);
+  mismatchDecision.decisions[0].members.pop();
+  assert.equal(validSnapshot(mismatchDecision), null);
+
+  const diffSnap = fSame.service.makeNameDecision({left, right, kind: 'different', reason: 'Confirmed different spells'});
+  assert.ok(validSnapshot(diffSnap));
+
+  const dupSide = structuredClone(diffSnap);
+  dupSide.decisions[0].sides = [[left, right], [left]];
+  assert.equal(validSnapshot(dupSide), null);
+
+  const missingSide = structuredClone(diffSnap);
+  missingSide.decisions[0].sides = [[left], [left]];
+  assert.equal(validSnapshot(missingSide), null);
+});
+
+test('runtime permission cache tracks pack, world item, actor, and embedded permissions without hooks', () => {
+  const f = runtimeFixture();
+  f.qi.hasIndex = true;
+  let scans = 0;
+  const packRow = f.rows[0];
+  const worldItem = {id: 'wi1', visible: true, item: {uuid: 'Item.wi1', name: 'World Spell', documentType: 'Item', subType: 'spell', system: {identifier: 'world-spell', source: {book: 'PHB', rules: '2014'}, level: 1, school: 'abj'}}};
+  const worldActor = {id: 'wa1', visible: true, testUserPermission: (_u, level) => actorEmbPerm && level === 'OBSERVER'};
+  let actorEmbPerm = true;
+  const actorDocRow = {item: {uuid: 'Actor.wa1', name: 'Hero', documentType: 'Actor', subType: 'character', system: {source: {book: 'PHB', rules: '2014'}}}};
+  const actorEmbRow = {item: {uuid: 'Actor.wa1.Item.ei1', name: 'Embedded Spell', documentType: 'Item', subType: 'spell', system: {identifier: 'emb-spell', source: {book: 'PHB', rules: '2014'}, level: 1, school: 'abj'}}};
+  f.game.items.set('wi1', worldItem);
+  f.game.actors.set('wa1', worldActor);
+  f.rows.push(worldItem, actorDocRow, actorEmbRow);
+  f.qi.search = () => { scans++; return f.rows; };
+
+  assert.equal(f.service.read().entries.has(packRow.item.uuid), true);
+  assert.equal(f.service.read().entries.has('Item.wi1'), true);
+  assert.equal(f.service.read().entries.has('Actor.wa1'), true);
+  assert.equal(f.service.read().entries.has('Actor.wa1.Item.ei1'), true);
+  assert.equal(scans, 1);
+
+  // Pack visibility revoke -> restore without hooks or QI rescan.
+  f.game.packs.get('fixture.spells').visible = false;
+  assert.equal(f.service.read().entries.has(packRow.item.uuid), false);
+  assert.equal(f.service.getMember(packRow.item.uuid).status, 'not-indexed');
+  assert.equal(f.service.read().entries.has('Item.wi1'), true);
+  f.game.packs.get('fixture.spells').visible = true;
+  assert.equal(f.service.read().entries.has(packRow.item.uuid), true);
+  assert.equal(f.service.getMember(packRow.item.uuid).status, 'pending');
+
+  // World item visibility toggle without hooks.
+  worldItem.visible = false;
+  assert.equal(f.service.read().entries.has('Item.wi1'), false);
+  worldItem.visible = true;
+  assert.equal(f.service.read().entries.has('Item.wi1'), true);
+
+  // Actor embedded permission & Actor visibility toggle without hooks.
+  actorEmbPerm = false;
+  assert.equal(f.service.read().entries.has('Actor.wa1.Item.ei1'), false);
+  assert.equal(f.service.read().entries.has('Actor.wa1'), true);
+  worldActor.visible = false;
+  assert.equal(f.service.read().entries.has('Actor.wa1'), false);
+
+  assert.equal(scans, 1);
+  f.service.destroy();
+});
+
+test('PublicationCatalog and identifySource tuple caches invalidate when publications are added or declared', () => {
+  const catalog = buildPublicationCatalog();
+  const env = prepareSourceEnvironment({
+    sourceCatalog: catalog,
+    packs: new Map([['custom.pack', {visible: true, title: 'Custom Pack', metadata: {packageName: 'custom', label: 'Custom Pack'}}]])
+  });
+  const addItem = {uuid: 'Compendium.custom.pack.Item.i1', package: 'custom.pack', system: {source: {book: 'CUSTOMBOOK', rules: '2014'}}};
+  const addItem2 = {uuid: 'Compendium.custom.pack.Item.i2', package: 'custom.pack', system: {source: {book: 'CUSTOMBOOK', rules: '2014'}}};
+  const declItem = {uuid: 'Item.decl1', system: {source: {book: 'DECLBOOK', rules: '2024'}}};
+
+  assert.equal(parseCitations('CUSTOMBOOK', catalog).every(c => !c.candidates.length), true);
+  assert.equal(identifySource(addItem, env).status, 'unknown');
+  assert.equal(identifySource(declItem, env).status, 'unknown');
+
+  catalog.add({id: 'custom-book', label: 'CUSTOMBOOK', title: 'Custom Book', aliases: ['CUSTOMBOOK']});
+  catalog.declare('DECLBOOK', 'Declared Book');
+
+  assert.equal(parseCitations('CUSTOMBOOK', catalog)[0].candidates[0].id, 'custom-book');
+  assert.equal(identifySource(addItem2, env).references[0].record.id, 'custom-book');
+  const worldResult = identifySource({uuid: 'Item.decl2', system: {source: {book: 'DECLBOOK', rules: '2024'}}}, env);
+  assert.equal(worldResult.status, 'confirmed');
+  assert.equal(worldResult.references[0].record.label, 'DECLBOOK');
+});
+
+test('calculateDescribedGrouping does not mutate shared described entries across excluded or includeRisk runs', () => {
+  const s1 = spell('s1', {name: 'Alpha', originalName: 'Alpha', system: {identifier: 'alpha', source: {book: 'TCE', rules: '2014'}, level: 1, school: 'abj'}});
+  const s2 = spell('s2', {name: 'Alpha (TCE)', originalName: 'Alpha (TCE)', system: {identifier: 'alpha-tce', source: {book: 'TCE', rules: '2014'}, level: 1, school: 'abj'}});
+  const env = prepareSourceEnvironment(groupingFixture().environment);
+  const described = describeGroupingIndex([s1, s2], env);
+  for (const e of described.values()) { e.key = null; e.risk = null; }
+
+  const first = calculateDescribedGrouping(described, {excluded: [s1.item.uuid]}, {includeRisk: false});
+  assert.equal(first.records[s1.item.uuid].warning, 'excluded');
+  assert.equal(first.records[s1.item.uuid].key, null);
+
+  const second = calculateDescribedGrouping(described, {excluded: []}, {includeRisk: true});
+  assert.equal(second.records[s1.item.uuid].warning, null);
+  assert.ok(second.records[s1.item.uuid].key);
+  assert.equal(second.records[s2.item.uuid].key, second.records[s1.item.uuid].key);
+  assert.equal(second.groups[second.records[s1.item.uuid].key].risk, 'implementation');
+  for (const e of described.values()) {
+    assert.equal(e.key, null);
+    assert.equal(e.risk, null);
+    assert.equal(e.warning, null);
+  }
 });

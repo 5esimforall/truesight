@@ -1,30 +1,99 @@
 /** Name collisions are review candidates, never identity or alias evidence. */
-export const normalizeName = value => typeof value === 'string'
-  ? value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ') : '';
-const unique = values => [...new Set(values)].sort();
+const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
+const MULTISPACE = /\s\s+|[\t\r\n\f\v]/;
+const BILINGUAL_PREFIX = /^([\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+)\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u;
+
+export const normalizeName = value => {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (PRINTABLE_ASCII.test(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    return MULTISPACE.test(lower) ? lower.replace(/\s+/g, ' ') : lower;
+  }
+  return trimmed.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
+};
+const unique = values => values.length <= 1 ? [...values] : [...new Set(values)].sort();
 const json = value => JSON.stringify(value ?? null,(_key,value)=>value instanceof Set?[...value].sort():value===undefined?null:value);
 const present = value => value !== undefined && value !== null && value !== '';
 
+function normalizeFieldValue(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object') return value;
+  if (value instanceof Set) {
+    const out = [];
+    for (const v of value) out.push(normalizeFieldValue(v));
+    return out.sort();
+  }
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = normalizeFieldValue(value[i]);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return JSON.parse(json(value));
+  const out = {};
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) out[key] = normalizeFieldValue(value[key]);
+  }
+  return out;
+}
+
 export function nameEvidence(item, indexed, original, identifier) {
   const evidence = [];
-  const add = (value, source) => {const key=normalizeName(value);if(key)evidence.push({key,value,source});};
-  add(item.name,'display');
-  for (const value of [indexed.originalName,indexed.flags?.babele?.originalName,item.originalName,item.flags?.babele?.originalName]) add(value,'original');
-  // Only a complete, corroborated bilingual pair can supply a translated name.
-  const bilingual = item.name?.match(/^([\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+)\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u);
-  if (bilingual && (normalizeName(bilingual[2])===normalizeName(original)
-    || normalizeName(bilingual[2]).replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')===identifier)) {
-    add(bilingual[1].trim(),'bilingual');add(bilingual[2],'bilingual');
+  const displayKey = normalizeName(item.name);
+  if (displayKey) evidence.push({key: displayKey, value: item.name, source: 'display'});
+  const o1 = indexed.originalName, o2 = indexed.flags?.babele?.originalName, o3 = item.originalName, o4 = item.flags?.babele?.originalName;
+  const o1Key = o1 !== undefined ? normalizeName(o1) : '';
+  if (o1Key) evidence.push({key: o1Key, value: o1, source: 'original'});
+  let seen2 = '', seen3 = '';
+  if (o2 !== undefined && o2 !== o1) {
+    const k = normalizeName(o2);
+    if (k && k !== o1Key) { seen2 = k; evidence.push({key: k, value: o2, source: 'original'}); }
   }
-  return evidence.filter((e,i)=>evidence.findIndex(v=>v.key===e.key&&v.source===e.source)===i);
+  if (o3 !== undefined && o3 !== o1 && o3 !== o2) {
+    const k = normalizeName(o3);
+    if (k && k !== o1Key && k !== seen2) { seen3 = k; evidence.push({key: k, value: o3, source: 'original'}); }
+  }
+  if (o4 !== undefined && o4 !== o1 && o4 !== o2 && o4 !== o3) {
+    const k = normalizeName(o4);
+    if (k && k !== o1Key && k !== seen2 && k !== seen3) evidence.push({key: k, value: o4, source: 'original'});
+  }
+  // Only a complete, corroborated bilingual pair can supply a translated name.
+  if (typeof item.name === 'string' && (item.name.indexOf(' ') !== -1 || /\s/.test(item.name))) {
+    const bilingual = item.name.match(BILINGUAL_PREFIX);
+    if (bilingual) {
+      const engNorm = normalizeName(bilingual[2]);
+      const origNorm = original === o1 ? o1Key : original ? normalizeName(original) : '';
+      if (engNorm === origNorm || engNorm.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') === identifier) {
+        const trimmedCn = bilingual[1].trim();
+        const k1 = normalizeName(trimmedCn);
+        if (k1) evidence.push({key: k1, value: trimmedCn, source: 'bilingual'});
+        if (engNorm && engNorm !== k1) evidence.push({key: engNorm, value: bilingual[2], source: 'bilingual'});
+      }
+    }
+  }
+  return evidence;
 }
 
 export function comparisonFields(entry) {
-  const system=entry.system, context=entry.context;
-  return JSON.parse(json({documentType:entry.documentType,type:entry.type,rules:entry.rules,identifier:entry.id,
-    category:system.type?.value,subtype:system.type?.subtype,baseItem:system.type?.baseItem,
-    owners:context?.owners,requirements:system.requirements,level:entry.spell?entry.level:context?.level??system.prerequisites?.level,
-    prerequisites:system.prerequisites,school:entry.school,rarity:system.rarity,magicalBonus:system.magicalBonus}));
+  const system = entry.system, context = entry.context;
+  return {
+    documentType: entry.documentType ?? null,
+    type: entry.type ?? null,
+    rules: entry.rules ?? null,
+    identifier: entry.id ?? null,
+    category: normalizeFieldValue(system.type?.value),
+    subtype: normalizeFieldValue(system.type?.subtype),
+    baseItem: normalizeFieldValue(system.type?.baseItem),
+    owners: normalizeFieldValue(context?.owners),
+    requirements: normalizeFieldValue(system.requirements),
+    level: normalizeFieldValue(entry.spell ? entry.level : context?.level ?? system.prerequisites?.level),
+    prerequisites: normalizeFieldValue(system.prerequisites),
+    school: normalizeFieldValue(entry.school),
+    rarity: normalizeFieldValue(system.rarity),
+    magicalBonus: normalizeFieldValue(system.magicalBonus)
+  };
 }
 
 // Bind decisions to their complete inputs, including missing/conflicting raw
@@ -37,6 +106,10 @@ export function decisionCurrent(decision, described) {
 }
 const separatedBy = (decision,a,b) => decision.sides.some((side,index)=>side.includes(a)&&decision.sides[1-index].includes(b));
 
+const physical=new Set(['weapon','equipment','consumable','tool','loot','container','backpack']);
+const ruleKinds=new Set(['spell','feat','class','subclass','race','background','facility']);
+const domainOf=e=>e.documentType!=='Item'?e.documentType:ruleKinds.has(e.type)?e.type:physical.has(e.type)?'physical':null;
+
 export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
   if(keys.get(a.uuid)&&keys.get(a.uuid)===keys.get(b.uuid))return {status:'grouped',basis:'reviewed-group'};
   const explicit=decisions.find(d=>d.kind==='different'&&separatedBy(d,a.uuid,b.uuid));
@@ -45,11 +118,8 @@ export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
   // type/category values cannot prove a different kind of rule object either.
   if(!a.sourceConflict&&!b.sourceConflict) {
     if(a.rules&&b.rules&&a.rules!==b.rules)return {status:'separate',basis:'generation'};
-    const physical=new Set(['weapon','equipment','consumable','tool','loot','container','backpack']);
-    const ruleKinds=new Set(['spell','feat','class','subclass','race','background','facility']);
-    const domain=e=>e.documentType!=='Item'?e.documentType:ruleKinds.has(e.type)?e.type:physical.has(e.type)?'physical':null;
-    const da=domain(a),db=domain(b);
-    if(da&&db&&da!==db&&!['unknown-type','type-context'].includes(a.warning)&&!['unknown-type','type-context'].includes(b.warning))return {status:'separate',basis:'object'};
+    const da=domainOf(a),db=domainOf(b);
+    if(da&&db&&da!==db&&a.warning!=='unknown-type'&&a.warning!=='type-context'&&b.warning!=='unknown-type'&&b.warning!=='type-context')return {status:'separate',basis:'object'};
   }
   return {status:'pending',basis:'unresolved'};
 }
@@ -57,26 +127,47 @@ export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
 
 export function comparePair(a,b,options={}) {
   const fieldsA=comparisonFields(a),fieldsB=comparisonFields(b),clues=[];
-  for(const field of Object.keys(fieldsA)) {
+  for(const field in fieldsA) {
     const left=fieldsA[field],right=fieldsB[field];
-    if(json(left)!==json(right)) clues.push({field,left:left??null,right:right??null,kind:present(left)&&present(right)?'difference':'missing'});
+    const same = left === right || (typeof left === 'object' && typeof right === 'object' && left !== null && right !== null && json(left) === json(right));
+    if(!same) clues.push({field,left:left??null,right:right??null,kind:present(left)&&present(right)?'difference':'missing'});
   }
   for(const entry of [a,b])if(entry.warning)clues.push({field:'diagnostic',member:entry.uuid,code:entry.warning,kind:'diagnostic'});
   return {...compareRelationship(a,b,options),clues};
 }
 
+function buildDecisionSides(decisions) {
+  const sides = new Map();
+  for (let i = 0; i < decisions.length; i++) {
+    const decision = decisions[i];
+    if (decision.kind !== 'different') continue;
+    for (let index = 0; index < decision.sides.length; index++) {
+      const side = decision.sides[index];
+      for (let j = 0; j < side.length; j++) {
+        const id = side[j];
+        let list = sides.get(id);
+        if (!list) { list = []; sides.set(id, list); }
+        list.push([decision.key, index]);
+      }
+    }
+  }
+  return sides;
+}
+
 // Cells share applied membership and every input that can explain separation.
 // Comparing representatives avoids quadratic scans of large edition families;
 // member-level differences are still computed for each displayed pair.
-function relationshipCells(members,described,keys,decisions) {
-  const sides=new Map(),cells=new Map();
-  for(const decision of decisions)if(decision.kind==='different')for(const [index,side] of decision.sides.entries())for(const id of side) {
-    if(!sides.has(id))sides.set(id,[]);sides.get(id).push([decision.key,index]);
-  }
-  for(const id of members) {
-    const e=described.get(id),signature=json([keys.get(id)??id,e.rules,e.sourceConflict,e.documentType,e.type,
-      ['unknown-type','type-context'].includes(e.warning),sides.get(id)??[]]);
-    if(!cells.has(signature))cells.set(signature,[]);cells.get(signature).push(id);
+function relationshipCells(members,described,keys,sides) {
+  const cells=new Map();
+  for(let i=0;i<members.length;i++) {
+    const id=members[i], e=described.get(id), memberSides=sides.get(id);
+    const typeWarn=e.warning==='unknown-type'||e.warning==='type-context';
+    const signature=memberSides
+      ? json([keys.get(id)??id,e.rules,e.sourceConflict,e.documentType,e.type,typeWarn,memberSides])
+      : `${keys.get(id)??id}\0${e.rules}\0${e.sourceConflict}\0${e.documentType}\0${e.type}\0${typeWarn}`;
+    let cell=cells.get(signature);
+    if(!cell){cell=[];cells.set(signature,cell);}
+    cell.push(id);
   }
   return [...cells.values()];
 }
@@ -85,36 +176,78 @@ function* cellPairs(cells) {
 }
 export function buildNameSets(described, keys, decisions=[]) {
   const buckets=new Map(),sets=new Map();
-  const current=decisions.filter(d=>decisionCurrent(d,described));
-  for(const entry of described.values())for(const evidence of entry.nameEvidence) {
-    if(!buckets.has(evidence.key))buckets.set(evidence.key,new Set());
-    buckets.get(evidence.key).add(entry.uuid);
+  const current=decisions.length?decisions.filter(d=>decisionCurrent(d,described)):[];
+  const sides=current.length?buildDecisionSides(current):new Map();
+  for(const entry of described.values()){
+    const evList=entry.nameEvidence;
+    for(let i=0;i<evList.length;i++){
+      const key=evList[i].key;
+      let set=buckets.get(key);
+      if(!set){set=new Set();buckets.set(key,set);}
+      set.add(entry.uuid);
+    }
   }
   for(const [name,ids] of buckets) {
     if(ids.size<2)continue;
-    const members=[...ids].sort(),signature=json(members);
-    if(sets.has(signature)){sets.get(signature).matches.push(name);continue;}
+    const members=[...ids].sort();
+    const signature=members.some(id=>id.includes('\0'))?JSON.stringify(members):members.join('\0');
+    const existingSet=sets.get(signature);
+    if(existingSet){existingSet.matches.push(name);continue;}
     // Keep existing reviewed units intact in the presentation.
-    const units=new Map();
-    for(const id of members){const key=keys.get(id)??id;if(!units.has(key))units.set(key,[]);units.get(key).push(id);}
     let pending=false;
-    for(const [left,right] of cellPairs(relationshipCells(members,described,keys,current))) {
-      if(compareRelationship(described.get(left[0]),described.get(right[0]),{keys,decisions:current}).status==='pending'){pending=true;break;}
+    const cells=relationshipCells(members,described,keys,sides);
+    if(cells.length>1 || (cells.length===1 && cells[0].length>1)){
+      outerCheck: for(let i=0;i<cells.length;i++){
+        for(let j=i;j<cells.length;j++){
+          if(i===j && cells[i].length<=1)continue;
+          if(compareRelationship(described.get(cells[i][0]),described.get(cells[j][0]),{keys,decisions:current}).status==='pending'){pending=true;break outerCheck;}
+        }
+      }
     }
     if(!pending)continue;
-    const entries=members.map(id=>described.get(id)),fields=entries.map(comparisonFields);
-    const differences=Object.keys(fields[0]).filter(field=>new Set(fields.map(value=>json(value[field]))).size>1);
-    sets.set(signature,{differences,warnings:unique(entries.map(e=>e.warning).filter(Boolean)),key:name,name:described.get(members[0]).names[0],members,matches:[name],
-      groups:[...units].map(([key,ids])=>({key:keys.get(ids[0])??null,members:ids})),
-      entryCount:members.length,groupCount:[...units.keys()].filter(key=>keys.get(units.get(key)[0])).length});
+    const units=new Map();
+    let groupCount=0;
+    for(let i=0;i<members.length;i++){
+      const id=members[i], key=keys.get(id)??id;
+      let list=units.get(key);
+      if(!list){list=[];units.set(key,list);if(keys.get(id))groupCount++;}
+      list.push(id);
+    }
+    const entries=new Array(members.length), fields=new Array(members.length);
+    const warningsSet=new Set();
+    for(let i=0;i<members.length;i++){
+      const e=described.get(members[i]);
+      entries[i]=e;
+      fields[i]=comparisonFields(e);
+      if(e.warning)warningsSet.add(e.warning);
+    }
+    const firstFields=fields[0], differences=[];
+    for(const field in firstFields){
+      const base=firstFields[field];
+      const baseIsObj=typeof base==='object'&&base!==null;
+      const baseJson=baseIsObj?json(base):null;
+      for(let i=1;i<fields.length;i++){
+        const val=fields[i][field];
+        if(baseIsObj || (typeof val==='object'&&val!==null)){
+          if((baseJson??json(base))!==json(val)){differences.push(field);break;}
+        }else if(val!==base){
+          differences.push(field);break;
+        }
+      }
+    }
+    const groups=[];
+    for(const [, unitIds] of units) groups.push({key:keys.get(unitIds[0])??null,members:unitIds});
+    sets.set(signature,{differences,warnings:[...warningsSet].sort(),key:name,name:entries[0].names[0],members,matches:[name],
+      groups,entryCount:members.length,groupCount});
   }
   return [...sets.values()].sort((a,b)=>a.key.localeCompare(b.key));
 }
 
 export function nameSetPairs(set,described,keys,decisions,{offset=0,limit=25}={}) {
-  const current=decisions.filter(d=>decisionCurrent(d,described)),result=[];
+  const current=decisions.length?decisions.filter(d=>decisionCurrent(d,described)):[],result=[];
+  const sides=current.length?buildDecisionSides(current):new Map();
   let position=0;
-  const cells=relationshipCells(set.members,described,keys,current);
+  const cells=relationshipCells(set.members,described,keys,sides);
   outer:for(const status of ['pending','separate','grouped'])for(const [lefts,rights] of cellPairs(cells)) {
     if(compareRelationship(described.get(lefts[0]),described.get(rights[0]),{keys,decisions:current}).status!==status)continue;
     const count=lefts===rights?lefts.length*(lefts.length-1)/2:lefts.length*rights.length;
@@ -132,6 +265,10 @@ export function nameSetPairs(set,described,keys,decisions,{offset=0,limit=25}={}
 /** Decisions are explicit review records. Incomplete observation retains them
  * but cannot activate them or supply missing evidence. */
 export function applyNameDecisions(snapshot,described,decisions,excluded=[]) {
+  if (!decisions || !decisions.length) {
+    snapshot.decisions = [];
+    return snapshot;
+  }
   snapshot.decisions=structuredClone(decisions);
   const current=decisions.filter(d=>decisionCurrent(d,described)),blocked=new Set(excluded);
   const detach=id=>{

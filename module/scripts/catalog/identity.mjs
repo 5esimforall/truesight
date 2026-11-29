@@ -1,4 +1,4 @@
-import { identifySource, prepareSourceEnvironment } from "./source-resolution.mjs";
+import { identifySource, prepareSourceEnvironment, extractPackId, extractPackIdFromUuid, getPackSourceMeta } from "./source-resolution.mjs";
 import {IDENTITY_FIELDS, DOCUMENT_TYPES, validIdentifier, prepareOwners, itemContext} from "./item-identity.mjs";
 
 import {nameEvidence, decisionCurrent} from './name-review.mjs';
@@ -7,9 +7,34 @@ import {nameEvidence, decisionCurrent} from './name-review.mjs';
 /** @type {readonly string[]} */
 export const GROUP_INDEX_FIELDS = Object.freeze(["originalName", "flags.babele.originalName", "flags.chris-premades.info.identifier", "flags.gambits-premades.gpsUuid", ...IDENTITY_FIELDS]);
 export const GROUP_RULE_VERSION = 3;
+
+const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
+const SAFE_JSON_ASCII = /^[\x20-\x21\x23-\x5B\x5D-\x7E]*$/;
+const MULTISPACE = /\s\s+|[\t\r\n\f\v]/;
+const SRD_PATTERN = /\bsrd(?:\b|\d)|\bsystem reference document\b/i;
+const CANONICAL_TYPES = new Set(["Item", ...DOCUMENT_TYPES]);
+const DOCUMENT_TYPE_SET = new Set(DOCUMENT_TYPES);
+const SPELL_SCHOOLS = new Set(["abj", "con", "div", "enc", "evo", "ill", "nec", "trs"]);
+
+function jsonAtom(value) {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'string') return SAFE_JSON_ASCII.test(value) ? '"' + value + '"' : JSON.stringify(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  return JSON.stringify(value);
+}
+
 const text = value => typeof value === "string" ? value.trim() : "";
 const english = value => /^[A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*$/.test(text(value));
-const nameKey = value => text(value).normalize("NFKC").toLowerCase().replace(/’/g,"'").replace(/\s+/g," ");
+const nameKey = value => {
+  const s = text(value);
+  if (!s) return "";
+  if (PRINTABLE_ASCII.test(s)) {
+    const lower = s.toLowerCase();
+    return MULTISPACE.test(lower) ? lower.replace(/\s+/g, " ") : lower;
+  }
+  return s.normalize("NFKC").toLowerCase().replace(/’/g,"'").replace(/\s+/g," ");
+};
 const slug = value => nameKey(value).replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
 const identifier = validIdentifier;
 // Current Quick Insert compendium results omit the document type segment.
@@ -19,11 +44,15 @@ const identifier = validIdentifier;
  */
 export function canonicalUuid(item) {
   const uuid = text(typeof item === "string" ? item : item?.uuid);
+  if (!uuid.startsWith("Compendium.")) return uuid;
   const type = typeof item === "string" ? "Item" : item?.documentType;
-  if (/^Compendium\.[^.]+\.[^.]+\.[^.]+$/.test(uuid) && ["Item", ...DOCUMENT_TYPES].includes(type)) {
-    const parts=uuid.split("."); parts.splice(3,0,type); return parts.join(".");
-  }
-  return uuid;
+  if (!type || !CANONICAL_TYPES.has(type)) return uuid;
+  const d1 = uuid.indexOf(".", 11);
+  if (d1 <= 11) return uuid;
+  const d2 = uuid.indexOf(".", d1 + 1);
+  if (d2 <= d1 + 1 || d2 + 1 >= uuid.length) return uuid;
+  if (uuid.indexOf(".", d2 + 1) !== -1) return uuid;
+  return uuid.slice(0, d2 + 1) + type + uuid.slice(d2);
 }
 export function normalizeGrouping(value = {}) {
   return {excluded: [...new Set((Array.isArray(value.excluded) ? value.excluded : []).filter(id => typeof id === 'string' && id.length < 500))]};
@@ -32,85 +61,146 @@ export function editionEvidence(item, environment={}) {
   const source=identifySource(item,environment);
   return {rules:source.rules,conflict:source.status==="edition-conflict"};
 }
-export function isSrdSource(item, environment={}) {
-  const packId=item.package || canonicalUuid(item).match(/^Compendium\.([^.]+\.[^.]+)\./)?.[1];
-  const pack=environment.packs?.get(packId);
-  const pkg=pack?.metadata?.packageType==="system"?environment.system:environment.modules?.get(pack?.metadata?.packageName);
-  const books=Object.keys(pkg?.flags?.dnd5e?.sourceBooks??{});
-  const source=item.system?.source;
-  return [source,source?.book,source?.custom,pack?.metadata?.flags?.dnd5e?.sourceBook,
-    books.length===1?books[0]:null,pack?.title,pack?.metadata?.label,item.packageName]
-    .some(value=>/\bsrd(?:\b|\d)|\bsystem reference document\b/i.test(text(value)));
+
+function isSrdItem(item, packId, environment, packMeta = null) {
+  const source = item.system?.source;
+  if ((typeof source === "string" && SRD_PATTERN.test(source))
+    || (typeof source?.book === "string" && SRD_PATTERN.test(source.book))
+    || (typeof source?.custom === "string" && SRD_PATTERN.test(source.custom))
+    || (typeof item.packageName === "string" && SRD_PATTERN.test(item.packageName))) {
+    return true;
+  }
+  if (!packId) return false;
+  if (packMeta) return packMeta.isSrdPack === true;
+  if (environment.packMetaCache) {
+    return getPackSourceMeta(packId, environment)?.isSrdPack === true;
+  }
+  const pack = environment.packs?.get(packId);
+  if (!pack) return false;
+  if (SRD_PATTERN.test(text(pack.metadata?.flags?.dnd5e?.sourceBook))
+    || SRD_PATTERN.test(text(pack.title))
+    || SRD_PATTERN.test(text(pack.metadata?.label))) return true;
+  const pkg = pack.metadata?.packageType === "system" ? environment.system : environment.modules?.get(pack.metadata?.packageName);
+  const map = pkg?.flags?.dnd5e?.sourceBooks;
+  if (map && typeof map === "object") {
+    let first = null;
+    for (const key in map) {
+      if (!Object.hasOwn(map, key)) continue;
+      if (first !== null) { first = null; break; }
+      first = key;
+    }
+    if (first && SRD_PATTERN.test(text(first))) return true;
+  }
+  return false;
 }
-function indexEntry(item, environment) {
-  const packId=item.package || canonicalUuid(item).match(/^Compendium\.([^.]+\.[^.]+)\./)?.[1];
-  if (packId) return environment.packs?.get(packId)?.index?.get(canonicalUuid(item).split(".").at(-1)) ?? item;
-  const parts=canonicalUuid(item).split('.');
+
+export function isSrdSource(item, environment={}) {
+  const packId = item.package || extractPackId({uuid: canonicalUuid(item)});
+  return isSrdItem(item, packId, environment);
+}
+
+function indexEntry(item, uuid, packId, environment, packMeta = null) {
+  if (packId) {
+    const lastDot = uuid.lastIndexOf(".");
+    const id = lastDot >= 0 ? uuid.slice(lastDot + 1) : uuid;
+    return (packMeta ? packMeta.pack : environment.packs?.get(packId))?.index?.get(id) ?? item;
+  }
+  const parts=uuid.split('.');
   const collection=environment.collections?.get(parts[0]) ?? (parts[0]==='Item'?environment.items:parts[0]==='Actor'?environment.actors:null);
   const document=collection?.get(parts[1]);
   if(parts.length===4) return (parts[2]==='Item'?document?.items:parts[2]==='JournalEntryPage'?document?.pages:null)?.get(parts[3])??item;
   return document??item;
 }
 function originalName(item, entry) {
-  const original=[entry.originalName,entry.flags?.babele?.originalName,item.originalName,item.flags?.babele?.originalName].find(english);
-  if(original)return text(original);
+  let original = null;
+  if (english(entry.originalName)) original = entry.originalName;
+  else if (english(entry.flags?.babele?.originalName)) original = entry.flags.babele.originalName;
+  else if (english(item.originalName)) original = item.originalName;
+  else if (english(item.flags?.babele?.originalName)) original = item.flags.babele.originalName;
+  if (original !== null) return text(original);
   // For untranslated or natively bilingual packs without originalName, require
   // the COMPLETE English segment to reproduce the COMPLETE stored identifier.
   // A bilingual prefix may contain only Han text/separators, never skipped
   // English qualifiers. This is corroboration, not arbitrary tail stripping.
   const name=text(item.name);
-  const bilingual=name.match(/^[\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u);
-  const candidate=english(name)?name:bilingual?.[1];
+  let candidate;
+  if (english(name)) {
+    candidate = name;
+  } else if (name.indexOf(' ') !== -1 || /\s/.test(name)) {
+    const bilingual = name.match(/^[\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u);
+    candidate = bilingual?.[1];
+  }
   return candidate&&slug(candidate)===item.system?.identifier?text(candidate):"";
 }
 function describe(result, environment) {
   const item=result.item,uuid=canonicalUuid(item),external=environment.externalIdentities?.get(uuid),
-    supplied=external?.status==='ready'?external:null,indexed=indexEntry(item,environment);
-  const system={...item.system,...indexed.system},type=supplied?.type??item.subType;
+    supplied=external?.status==='ready'?external:null;
+  const packId = item.package || extractPackIdFromUuid(uuid);
+  const packMeta = packId && environment.packMetaCache ? getPackSourceMeta(packId, environment) : null;
+  const indexed=indexEntry(item,uuid,packId,environment,packMeta);
+  const system = indexed === item || item.system === indexed.system ? (item.system ?? {}) : !item.system ? (indexed.system ?? {}) : !indexed.system ? item.system : {...item.system,...indexed.system};
+  const type=supplied?.type??item.subType;
   const source=identifySource(supplied?{uuid:item.uuid,source:item.source,system:{...system,source:{...system.source,rules:supplied.rules,page:supplied.page}}}:item,environment);
   const id=supplied?.identifier??identifier(system.identifier),name=supplied?.originalName??originalName(item,indexed);
-  const suffix=name.match(/^(.+?)\s+\(([^()]+)\)$/);
   let base=nameKey(name),suffixBook=null;
-  if(suffix) {
-    const candidates=environment.sourceCatalog.lookup(suffix[2]);
-    const references=source.references.filter(ref=>ref.record).map(ref=>ref.record.id);
-    const matched=candidates.filter(book=>references.includes(book.id));
-    if(matched.length===1){base=nameKey(suffix[1]);suffixBook=matched[0].id;}
+  if(name.endsWith(')')) {
+    const suffix=name.match(/^(.+?)\s+\(([^()]+)\)$/);
+    if(suffix) {
+      const candidates=environment.sourceCatalog.lookup(suffix[2]);
+      if(candidates.length) {
+        const references=[];
+        for(let i=0;i<source.references.length;i++)if(source.references[i].record)references.push(source.references[i].record.id);
+        let matched=null,matchCount=0;
+        for(let i=0;i<candidates.length;i++)if(references.includes(candidates[i].id)){matched=candidates[i];if(++matchCount>1)break;}
+        if(matchCount===1){base=nameKey(suffix[1]);suffixBook=matched.id;}
+      }
+    }
   }
   const spell=(!environment.system?.id||environment.system.id==="dnd5e")&&item.documentType==="Item"&&item.subType==="spell";
   const suppliedConflict=supplied&&((system.identifier&&system.identifier!==supplied.identifier)||(item.subType&&item.subType!==supplied.type));
   const suppliedEdition=supplied&&['2014','2024'].includes(system.source?.rules)&&system.source.rules!==supplied.rules;
   const warning=suppliedEdition?'edition':suppliedConflict?'context-conflict':external&&!supplied?external.warning:source.status==="edition-conflict"?"edition":source.status==="source-conflict"?"source":
     !spell?null:!source.rules?"rules":!id?"identifier":
-    !Number.isInteger(system.level)||system.level<0||system.level>9||!["abj","con","div","enc","evo","ill","nec","trs"].includes(system.school)?"spell":null;
-  const fingerprint=JSON.stringify([item.documentType,item.subType,id,source.rules,system.level??null,system.school??null,
-    source.status==="edition-conflict"||source.status==="source-conflict"?source.status:null]);
-  const nameFingerprint=JSON.stringify([base,suffixBook]);
+    !Number.isInteger(system.level)||system.level<0||system.level>9||!SPELL_SCHOOLS.has(system.school)?"spell":null;
+  const statusTag = source.status === "edition-conflict" || source.status === "source-conflict" ? source.status : null;
+  const fingerprint='['+jsonAtom(item.documentType)+','+jsonAtom(item.subType)+','+jsonAtom(id)+','+jsonAtom(source.rules)+','+jsonAtom(system.level??null)+','+jsonAtom(system.school??null)+','+jsonAtom(statusTag)+']';
+  const nameFingerprint='['+jsonAtom(base)+','+jsonAtom(suffixBook)+']';
   const automated=Boolean(indexed.flags?.["chris-premades"]?.info?.identifier || indexed.flags?.["gambits-premades"]?.gpsUuid);
+  const names = item.name ? (name ? [item.name, name] : [item.name]) : (name ? [name] : []);
   return {result,uuid,spell,id,rules:source.rules,level:system.level,school:system.school,warning,fingerprint,nameFingerprint,
+    subType:item.subType,img:typeof item.img==='string'?item.img:null,contextJson:'null',
     type,system,source,externalContext:supplied?.context,trace:supplied?.trace,nameEvidence:nameEvidence(item,supplied?{...indexed,originalName:name}:indexed,name,id),documentType:item.documentType,sourceConflict:Boolean(suppliedEdition)||["edition-conflict","source-conflict"].includes(source.status),
     origin:text(indexed._stats?.compendiumSource ?? item._stats?.compendiumSource),
-    base,suffixBook,names:[item.name,name].filter(Boolean),tags:automated?["automation"]:[],srd:isSrdSource(item,environment),key:null,risk:null,kind:null};
+    base,suffixBook,names,tags:automated?["automation"]:[],srd:isSrdItem(item,packId,environment,packMeta),key:null,risk:null,kind:null};
 }
 const isOwnerEntry = entry => entry?.documentType === 'Item' && ['class', 'subclass', 'race', 'background'].includes(entry.type);
 
+function isValidCompendiumOrigin(origin, documentType) {
+  if (!origin.startsWith("Compendium.")) return false;
+  const d1 = origin.indexOf(".", 11);
+  if (d1 <= 11) return false;
+  const d2 = origin.indexOf(".", d1 + 1);
+  if (d2 <= d1 + 1) return false;
+  const d3 = origin.indexOf(".", d2 + 1);
+  if (d3 <= d2 + 1) return false;
+  return origin.slice(d2 + 1, d3) === documentType && origin.indexOf(".", d3 + 1) === -1 && d3 + 1 < origin.length;
+}
+
 function finalizeEntry(entry, owners, environment) {
   entry.kind=entry.spell?'spell':entry.documentType==='Item'?entry.type:'document';
-  entry.context=null;entry.reason=null;entry.groupReason='identifier';
+  entry.context=null;entry.contextJson='null';entry.reason=null;entry.groupReason='identifier';
   if (entry.spell) return;
-  const knownDocument=entry.documentType==='Item'||DOCUMENT_TYPES.includes(entry.documentType)
+  const knownDocument=entry.documentType==='Item'||DOCUMENT_TYPE_SET.has(entry.documentType)
     || Object.hasOwn(environment.system?.documentTypes??{},entry.documentType);
   const isItem=entry.documentType==='Item'&&(!environment.system?.id||environment.system.id==='dnd5e');
   const identity=isItem?(entry.externalContext?{context:entry.externalContext}:itemContext(entry,owners,environment)):{context:{documentType:entry.documentType,type:entry.type??null}};
   entry.warning=entry.warning||(!knownDocument||identity.warning==='unknown-type'?'unknown-type':isItem&&!entry.rules?'rules':isItem&&!entry.id?'identifier':identity.warning??null);
   entry.context=identity.context??null;
-  const origin=canonicalUuid({uuid:entry.origin,documentType:entry.documentType});
-  const originParts=origin.split('.');
-  const validOrigin=originParts.length===5&&originParts[0]==='Compendium'&&originParts[3]===entry.documentType;
+  const origin=entry.origin ? canonicalUuid({uuid:entry.origin,documentType:entry.documentType}) : '';
+  const validOrigin=origin ? isValidCompendiumOrigin(origin, entry.documentType) : false;
   if (!isItem) {
     entry.kind='document';
-    const uuidParts=entry.uuid.split('.');
-    const selfOrigin=uuidParts.length===5&&uuidParts[0]==='Compendium'&&uuidParts[3]===entry.documentType?entry.uuid:null;
+    const selfOrigin=isValidCompendiumOrigin(entry.uuid, entry.documentType)?entry.uuid:null;
     entry.groupReason='origin';
     entry.context={...entry.context,origin:validOrigin?origin:selfOrigin};
     if (!validOrigin&&!selfOrigin) entry.reason='origin';
@@ -125,9 +215,11 @@ function finalizeEntry(entry, owners, environment) {
         prerequisites:[...(entry.system.prerequisites?.items??[])].sort(),classIdentifier:text(entry.system.classIdentifier)};
     }
   }
-  entry.fingerprint=JSON.stringify(['identity-v2',entry.documentType,entry.type,entry.id,entry.rules,entry.context,entry.warning]);
+  const contextJson = entry.context == null ? 'null' : JSON.stringify(entry.context);
+  entry.contextJson = contextJson;
+  entry.fingerprint = '["identity-v2",' + jsonAtom(entry.documentType) + ',' + jsonAtom(entry.type) + ',' + jsonAtom(entry.id) + ',' + jsonAtom(entry.rules) + ',' + contextJson + ',' + jsonAtom(entry.warning) + ']';
   if(entry.fingerprint.length>2000) {
-    entry.warning='context-size';entry.context=null;
+    entry.warning='context-size';entry.context=null;entry.contextJson='null';
     // Oversized metadata never participates in grouping. Bound its diagnostic
     // record without using a lossy signature to establish identity.
     entry.fingerprint=JSON.stringify(['context-size',entry.fingerprint.length,entry.fingerprint.slice(0,1000)]);
@@ -136,7 +228,11 @@ function finalizeEntry(entry, owners, environment) {
 
 export function describeGroupingIndexWithOwners(results, environment={}) {
   environment=prepareSourceEnvironment(environment);
-  const entries=new Map(results.map(result=>{const entry=describe(result,environment);return [entry.uuid,entry];}));
+  const entries=new Map();
+  for (let i = 0; i < results.length; i++) {
+    const entry=describe(results[i],environment);
+    entries.set(entry.uuid,entry);
+  }
   const owners=prepareOwners(entries);
   for (const entry of entries.values()) finalizeEntry(entry, owners, environment);
   return {entries, owners, environment};
@@ -154,7 +250,8 @@ export function updateDescribedGroupingIndex(previousDescribed, previousOwners, 
   const nextEntries = new Map();
   const toFinalize = [];
   let ownersChanged = false;
-  for (const result of results) {
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
     const uuid = canonicalUuid(result.item);
     const prev = previousDescribed.get(uuid);
     if (prev && !dirtyUuids.has(uuid) && prev.result.item === result.item) {
@@ -176,10 +273,14 @@ export function updateDescribedGroupingIndex(previousDescribed, previousOwners, 
   if (ownersChanged) {
     return describeGroupingIndexWithOwners(results, {...environment, sourceCache: new WeakMap()});
   }
-  for (const entry of toFinalize) finalizeEntry(entry, previousOwners, environment);
+  for (let i = 0; i < toFinalize.length; i++) finalizeEntry(toFinalize[i], previousOwners, environment);
   return {entries: nextEntries, owners: previousOwners, environment};
 }
-function addTo(map,key,value) {if(!map.has(key))map.set(key,[]);map.get(key).push(value);}
+function addTo(map,key,value) {
+  let list = map.get(key);
+  if (!list) { list = []; map.set(key, list); }
+  list.push(value);
+}
 
 /** Explicit computation, never invoked by ordinary search/index refresh. */
 export function calculateGrouping(results,environment={},preferences=normalizeGrouping(),{includeRisk=false}={}) {
@@ -188,55 +289,123 @@ export function calculateGrouping(results,environment={},preferences=normalizeGr
 
 // Work on fresh entry records: normalized metadata can be shared across reads
 // and previews, while candidate warnings and membership remain computation-local.
-const copyEntries = entries => new Map([...entries].map(([id, entry]) => [id, {...entry}]));
+function copyEntries(entries) {
+  const out = new Map();
+  for (const [id, entry] of entries) out.set(id, {...entry});
+  return out;
+}
 export function calculateDescribedGrouping(described,preferences=normalizeGrouping(),{includeRisk=false}={}) {
-  const entries=copyEntries(described),buckets=new Map(),excluded=new Set(preferences.excluded??[]);
-  for(const entry of entries.values()) if(!entry.warning&&!excluded.has(entry.uuid)&&(entry.groupReason!=='origin'||entry.context?.origin)) {
-    const key=entry.spell?`spell:${entry.rules}:${entry.id}`:
-      JSON.stringify([entry.documentType,entry.type,entry.rules,entry.groupReason==='origin'?entry.context.origin:entry.id]);
-    addTo(buckets,key,entry);
+  const buckets=new Map(),excluded=new Set(preferences.excluded??[]);
+  const groups=Object.create(null),records=Object.create(null);
+  for(const entry of described.values()) {
+    const isExcluded = excluded.has(entry.uuid);
+    records[entry.uuid] = {
+      fingerprint: entry.fingerprint,
+      nameFingerprint: null,
+      key: null,
+      warning: isExcluded ? "excluded" : entry.warning,
+      reason: isExcluded ? "excluded" : entry.warning ?? entry.reason ?? "no-match"
+    };
+    if(!entry.warning&&!isExcluded&&(entry.groupReason!=='origin'||entry.context?.origin)) {
+      const key=entry.spell?`spell:${entry.rules}:${entry.id}`:
+        '['+jsonAtom(entry.documentType)+','+jsonAtom(entry.type)+','+jsonAtom(entry.rules)+','+jsonAtom(entry.groupReason==='origin'?entry.context.origin:entry.id)+']';
+      addTo(buckets,key,entry);
+    }
   }
-  const candidates=new Map(),names=new Map();
+  const candidates=new Map(),names=includeRisk?new Map():null;
   for(const [key,members] of buckets) {
     if(members[0].spell) {
-      if(new Set(members.map(e=>`${e.level}:${e.school}`)).size!==1){for(const e of members)e.warning="spell";continue;}
+      const level0=members[0].level,school0=members[0].school;
+      let spellConflict=false;
+      for(let i=1;i<members.length;i++)if(members[i].level!==level0||members[i].school!==school0){spellConflict=true;break;}
+      if(spellConflict){
+        for(let i=0;i<members.length;i++){
+          const rec=records[members[i].uuid];
+          rec.warning="spell";
+          rec.reason="spell";
+        }
+        continue;
+      }
       const candidate={key,members,risk:null,reason:"identifier"};candidates.set(key,candidate);
-      for(const base of new Set(members.map(e=>e.base).filter(Boolean)))addTo(names,`${members[0].rules}:${base}`,candidate);
+      if(names){
+        if(members[0].base)addTo(names,`${members[0].rules}:${members[0].base}`,candidate);
+        for(let i=1;i<members.length;i++)if(members[i].base&&members[i].base!==members[0].base)addTo(names,`${members[0].rules}:${members[i].base}`,candidate);
+      }
+    } else if(members.length===1) {
+      const m=members[0];
+      const contextJson=m.contextJson??(m.context==null?'null':JSON.stringify(m.context));
+      if(key.length+contextJson.length+1>500){
+        const rec=records[m.uuid];
+        rec.warning='context-size';
+        rec.reason='context-size';
+      }
     } else {
       const contexts=new Map();
-      for (const entry of members) addTo(contexts,JSON.stringify(entry.context),entry);
-      for (const compatible of contexts.values()) {
-        if (contexts.size>1) for (const entry of compatible) entry.reason='context-difference';
-        const contextKey=JSON.stringify([...JSON.parse(key),compatible[0].context]);
-        if(contextKey.length>500){for(const entry of compatible)entry.warning='context-size';continue;}
-        candidates.set(contextKey,{key:contextKey,members:compatible,risk:null,
-          reason:compatible[0].groupReason==='origin'?'origin':'item-identity'});
+      for (let i=0;i<members.length;i++){
+        const m=members[i];
+        const contextJson=m.contextJson??(m.context==null?'null':JSON.stringify(m.context));
+        addTo(contexts,contextJson,m);
+      }
+      for (const [contextJson, compatible] of contexts) {
+        if (contexts.size>1) for (let i=0;i<compatible.length;i++) records[compatible[i].uuid].reason='context-difference';
+        const contextKey=key.slice(0,-1)+','+contextJson+']';
+        if(contextKey.length>500){
+          for (let i=0;i<compatible.length;i++){
+            const rec=records[compatible[i].uuid];
+            rec.warning='context-size';
+            rec.reason='context-size';
+          }
+          continue;
+        }
+        if(compatible.length>1){
+          candidates.set(contextKey,{key:contextKey,members:compatible,risk:null,
+            reason:compatible[0].groupReason==='origin'?'origin':'item-identity'});
+        }
       }
     }
   }
-  if(includeRisk) for(const related of names.values()) {
-    const clusters=[...new Set(related)].filter(c=>candidates.has(c.key));
+  if(names) for(const related of names.values()) {
+    const clusters=[];
+    const seenCluster=new Set();
+    for(let i=0;i<related.length;i++){
+      const c=related[i];
+      if(!seenCluster.has(c)&&candidates.has(c.key)){seenCluster.add(c);clusters.push(c);}
+    }
     if(clusters.length<2)continue;
     const members=clusters.flatMap(c=>c.members);
-    // No transitive name chains or ambiguous roots. Every member must have
-    // the same corroborated full base name when available; at least one suffix
-    // and exactly one unsuffixed identifier family are required. Missing names
-    // in that root family inherit only its already validated identifier link.
-    if(new Set(members.map(e=>e.base).filter(Boolean)).size!==1||new Set(members.map(e=>`${e.level}:${e.school}`)).size!==1)continue;
-    const roots=clusters.filter(c=>c.members.some(e=>e.base&&!e.suffixBook));
-    if(roots.length!==1||!members.some(e=>e.suffixBook))continue;
-    if(clusters.filter(c=>c!==roots[0]).some(c=>c.members.some(e=>!e.suffixBook)))continue;
-    const root=roots[0];
-    for(const c of clusters)if(c!==root)candidates.delete(c.key);
+    let baseName=null,baseConflict=false,sig=null,sigConflict=false,hasSuffix=false;
+    for(let i=0;i<members.length;i++){
+      const e=members[i];
+      if(e.base){if(baseName===null)baseName=e.base;else if(baseName!==e.base){baseConflict=true;break;}}
+      const s=`${e.level}:${e.school}`;
+      if(sig===null)sig=s;else if(sig!==s){sigConflict=true;break;}
+      if(e.suffixBook)hasSuffix=true;
+    }
+    if(baseConflict||sigConflict||baseName===null||!hasSuffix)continue;
+    let root=null,rootCount=0;
+    for(let i=0;i<clusters.length;i++){
+      const c=clusters[i];
+      if(c.members.some(e=>e.base&&!e.suffixBook)){root=c;if(++rootCount>1)break;}
+    }
+    if(rootCount!==1||!root)continue;
+    if(clusters.some(c=>c!==root&&c.members.some(e=>!e.suffixBook)))continue;
+    for(let i=0;i<clusters.length;i++)if(clusters[i]!==root)candidates.delete(clusters[i].key);
     root.members=members;root.risk="implementation";root.reason="source-suffix";
   }
-  const groups=Object.create(null),records=Object.create(null);
   for(const candidate of candidates.values())if(candidate.members.length>1) {
-    groups[candidate.key]={kind:candidate.members[0].kind,context:candidate.members[0].context,rules:candidate.members[0].rules,level:candidate.members[0].level,school:candidate.members[0].school,risk:candidate.risk,reason:candidate.reason,members:candidate.members.map(e=>e.uuid).sort()};
-    for(const e of candidate.members){e.key=candidate.key;e.risk=candidate.risk;}
+    const first=candidate.members[0];
+    const memberIds=new Array(candidate.members.length);
+    for(let i=0;i<candidate.members.length;i++){
+      const e=candidate.members[i];
+      memberIds[i]=e.uuid;
+      const rec=records[e.uuid];
+      rec.key=candidate.key;
+      rec.reason=null;
+      if(candidate.risk)rec.nameFingerprint=e.nameFingerprint;
+    }
+    memberIds.sort();
+    groups[candidate.key]={kind:first.kind,context:first.context,rules:first.rules,level:first.level,school:first.school,risk:candidate.risk,reason:candidate.reason,members:memberIds};
   }
-  for(const e of entries.values())records[e.uuid]={fingerprint:e.fingerprint,nameFingerprint:e.risk?e.nameFingerprint:null,key:e.key,
-    warning:excluded.has(e.uuid)?"excluded":e.warning,reason:e.key?null:excluded.has(e.uuid)?"excluded":e.warning??e.reason??"no-match"};
   return {version:1,ruleVersion:GROUP_RULE_VERSION,createdAt:Date.now(),includeRisk,records,groups,decisions:[]};
 }
 
@@ -246,36 +415,103 @@ export function buildGroupingCatalog(results,environment={},snapshot=null,prefer
   return buildDescribedGroupingCatalog(describeGroupingIndex(results,environment),snapshot,preferences);
 }
 export function buildDescribedGroupingCatalog(described,snapshot=null,preferences=normalizeGrouping()) {
-  const entries=copyEntries(described),groups=new Map(),excluded=new Set(preferences.excluded??[]);
-  const confirmed=new Set((snapshot?.decisions??[]).filter(d=>d.kind==='same'&&decisionCurrent(d,described)).map(d=>d.key));
+  const entries=copyEntries(described),groups=new Map(),groupMemberIds=new Map(),excluded=new Set(preferences.excluded??[]);
+  const confirmed=new Set();
+  const decisions=snapshot?.decisions;
+  if(decisions?.length){
+    for(let i=0;i<decisions.length;i++){
+      const d=decisions[i];
+      if(d.kind==='same'&&decisionCurrent(d,described))confirmed.add(d.key);
+    }
+  }
+  const snapRecords=snapshot?.records,snapGroups=snapshot?.groups,validRule=snapshot?.ruleVersion===GROUP_RULE_VERSION;
+  const memberSets=new Map();
   let changed=0;
   for(const entry of entries.values()) {
-    const previous=snapshot?.records?.[entry.uuid];
-    const group=previous?.key&&snapshot?.groups?.[previous.key],manual=group?.reason==='reviewed-name';
-    const current=previous&&previous.fingerprint===entry.fingerprint&&(!previous.nameFingerprint||previous.nameFingerprint===entry.nameFingerprint)&&(!manual||confirmed.has(previous.key));
-    if(!current||snapshot?.ruleVersion!==GROUP_RULE_VERSION||(previous?.warning==="excluded")!==excluded.has(entry.uuid))changed++;
-    if(previous?.key&&!current)entry.warning=entry.warning||"identity";
-    if(excluded.has(entry.uuid))entry.warning="excluded";
-    if(snapshot?.ruleVersion===GROUP_RULE_VERSION&&current&&(!entry.warning||manual)&&!excluded.has(entry.uuid)&&group?.members.includes(entry.uuid)) {
-      entry.key=previous.key;entry.risk=group.risk;entry.kind=group.kind;addTo(groups,entry.key,entry);
+    const previous=snapRecords?.[entry.uuid];
+    const prevKey=previous?.key;
+    const group=prevKey&&snapGroups?.[prevKey],manual=group?.reason==='reviewed-name';
+    const current=previous&&previous.fingerprint===entry.fingerprint&&(!previous.nameFingerprint||previous.nameFingerprint===entry.nameFingerprint)&&(!manual||confirmed.has(prevKey));
+    const isExcluded=excluded.has(entry.uuid);
+    if(!current||!validRule||(previous?.warning==="excluded")!==isExcluded)changed++;
+    if(prevKey&&!current)entry.warning=entry.warning||"identity";
+    if(isExcluded)entry.warning="excluded";
+    let inGroup=false;
+    if(validRule&&current&&(!entry.warning||manual)&&!isExcluded&&group){
+      if(group.members.length<=4) inGroup=group.members.includes(entry.uuid);
+      else {
+        let mset=memberSets.get(prevKey);
+        if(!mset){mset=new Set(group.members);memberSets.set(prevKey,mset);}
+        inGroup=mset.has(entry.uuid);
+      }
+    }
+    if(inGroup) {
+      entry.key=prevKey;entry.risk=group.risk;entry.kind=group.kind;
+      let bucket=groups.get(prevKey);
+      let idList;
+      if(!bucket){
+        bucket=[];groups.set(prevKey,bucket);
+        idList=[];groupMemberIds.set(prevKey,idList);
+      }else{
+        idList=groupMemberIds.get(prevKey);
+      }
+      bucket.push(entry);
+      idList.push(entry.uuid);
     } else if(current&&previous?.warning&&previous.warning!=="excluded"&&!entry.warning)entry.warning=previous.warning;
     entry.reason=entry.key?null:entry.warning??(current&&previous.reason!=='excluded'?previous.reason:entry.reason??'awaiting-review');
+    entry.status=entry.key?'member':entry.warning==='identity'?'invalidated':
+      (entry.warning==='edition'||entry.warning==='source'||entry.warning==='spell'||entry.warning==='context-conflict')?'conflict':
+      entry.reason==='awaiting-review'?'pending':'independent';
+    entry.effectiveReason=inGroup?(group.reason??entry.reason):entry.reason;
   }
-  for(const uuid of Object.keys(snapshot?.records??{}))if(!entries.has(uuid))changed++;
-  return {entries,groups,changed};
+  if(snapRecords)for(const uuid in snapRecords)if(Object.hasOwn(snapRecords,uuid)&&!entries.has(uuid))changed++;
+  return {entries,groups,groupMemberIds,changed};
 }
 
 export function groupingDiff(previous,next,preferences=normalizeGrouping()) {
   const old=previous?.groups??{},groups=next.groups;
-  const membership=snapshot=>new Map(Object.entries(snapshot).flatMap(([key,g])=>g.members.map(id=>[id,key])));
-  const before=membership(old),after=membership(groups);
-  let added=0,merged=0,split=0;
-  for(const g of Object.values(groups)) {
-    const parents=new Set(g.members.map(id=>before.get(id)).filter(Boolean));
-    if(!parents.size)added++;
-    if(parents.size>1)merged++;
+  const before=new Map(),after=new Map();
+  for(const key in old){
+    if(!Object.hasOwn(old,key))continue;
+    const members=old[key].members;
+    for(let i=0;i<members.length;i++)before.set(members[i],key);
   }
-  for(const g of Object.values(old))if(new Set(g.members.map(id=>after.get(id)??id)).size>1)split++;
-  return {added,merged,split,groups:Object.keys(groups).length,joined:after.size,
-    independent:Object.values(next.records).filter(r=>!r.key).length,risky:Object.values(groups).filter(g=>g.risk).length};
+  for(const key in groups){
+    if(!Object.hasOwn(groups,key))continue;
+    const members=groups[key].members;
+    for(let i=0;i<members.length;i++)after.set(members[i],key);
+  }
+  let added=0,merged=0,split=0,groupCount=0,risky=0;
+  for(const key in groups){
+    if(!Object.hasOwn(groups,key))continue;
+    groupCount++;
+    const g=groups[key];
+    if(g.risk)risky++;
+    let firstParent=null,hasMultiple=false;
+    for(let i=0;i<g.members.length;i++){
+      const p=before.get(g.members[i]);
+      if(!p)continue;
+      if(firstParent===null)firstParent=p;
+      else if(firstParent!==p){hasMultiple=true;break;}
+    }
+    if(firstParent===null)added++;
+    if(hasMultiple)merged++;
+  }
+  for(const key in old){
+    if(!Object.hasOwn(old,key))continue;
+    const members=old[key].members;
+    let firstAfter=null;
+    for(let i=0;i<members.length;i++){
+      const id=members[i];
+      const a=after.get(id)??id;
+      if(firstAfter===null)firstAfter=a;
+      else if(firstAfter!==a){split++;break;}
+    }
+  }
+  let independent=0;
+  const nextRecords=next.records;
+  for(const uuid in nextRecords){
+    if(Object.hasOwn(nextRecords,uuid)&&!nextRecords[uuid].key)independent++;
+  }
+  return {added,merged,split,groups:groupCount,joined:after.size,independent,risky};
 }

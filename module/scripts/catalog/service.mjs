@@ -1,42 +1,143 @@
 import {describeGroupingIndexWithOwners, updateDescribedGroupingIndex, buildDescribedGroupingCatalog, calculateDescribedGrouping, canonicalUuid, groupingDiff, GROUP_RULE_VERSION} from './identity.mjs';
 import {prepareSourceEnvironment} from './source-resolution.mjs';
-import {emptyReview, readReview, mergeReviewSnapshot} from './state.mjs';
+import {emptyReview, readReview, mergeReviewSnapshot, clonePlain, cloneSnapshot, cloneReviewState, snapshotsEqual, reviewStatesEqual} from './state.mjs';
 import {buildNameSets, nameSetPairs, decisionEvidence, decisionCurrent, comparePair, compareRelationship, applyNameDecisions, comparisonFields} from './name-review.mjs';
 import {readRuleEvidence} from './rule-evidence.mjs';
 import {ALL_CHANGES, affects} from '../changes.mjs';
 
-function clonePlain(value) {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i++) out[i] = clonePlain(value[i]);
+function clonePublicationRecord(r) {
+  return {
+    id: r.id,
+    family: r.family,
+    familyLabel: r.familyLabel,
+    label: r.label,
+    title: r.title,
+    rules: r.rules,
+    strictRules: r.strictRules,
+    year: r.year,
+    category: r.category
+  };
+}
+
+function cloneSource(s) {
+  if (!s) return null;
+  const refs = s.references;
+  let references;
+  if (refs.length === 0) {
+    references = [];
+  } else if (refs.length === 1 && refs[0].candidates.length === 1 && refs[0].record === refs[0].candidates[0]) {
+    const ref = refs[0];
+    const clonedRecord = clonePublicationRecord(ref.record);
+    references = [{
+      record: clonedRecord,
+      candidates: [clonedRecord],
+      page: ref.page,
+      raw: ref.raw,
+      confidence: ref.confidence
+    }];
+  } else {
+    references = new Array(refs.length);
+    for (let i = 0; i < refs.length; i++) {
+      const ref = refs[i];
+      const cands = ref.candidates;
+      const candidates = new Array(cands.length);
+      let clonedRecord = null;
+      for (let j = 0; j < cands.length; j++) {
+        const cloned = clonePublicationRecord(cands[j]);
+        candidates[j] = cloned;
+        if (cands[j] === ref.record) clonedRecord = cloned;
+      }
+      references[i] = {
+        record: ref.record ? (clonedRecord ?? clonePublicationRecord(ref.record)) : null,
+        candidates,
+        page: ref.page,
+        raw: ref.raw,
+        confidence: ref.confidence
+      };
+    }
+  }
+  const raw = s.raw;
+  let rawCopy;
+  if (raw.length === 0) {
+    rawCopy = [];
+  } else if (raw.length === 1) {
+    rawCopy = [{field: raw[0].field, value: raw[0].value}];
+  } else {
+    rawCopy = new Array(raw.length);
+    for (let i = 0; i < raw.length; i++) rawCopy[i] = {field: raw[i].field, value: raw[i].value};
+  }
+  return {
+    external: s.external,
+    origin: s.origin,
+    packId: s.packId,
+    location: s.location,
+    packageName: s.packageName,
+    book: s.book,
+    custom: s.custom,
+    externalSource: s.externalSource,
+    rules: s.rules,
+    page: s.page,
+    packBook: s.packBook,
+    packageBook: s.packageBook,
+    status: s.status,
+    references,
+    unresolved: s.unresolved.length ? s.unresolved.slice() : [],
+    documentRules: s.documentRules,
+    raw: rawCopy
+  };
+}
+
+function cloneContext(c) {
+  if (c === null || typeof c !== 'object') return c;
+  if (Array.isArray(c)) {
+    const out = new Array(c.length);
+    for (let i = 0; i < c.length; i++) out[i] = cloneContext(c[i]);
     return out;
   }
-  if (value instanceof Map) {
-    const out = new Map();
-    for (const [k, v] of value) out.set(k, clonePlain(v));
-    return out;
-  }
-  if (value instanceof Set) {
-    const out = new Set();
-    for (const v of value) out.add(clonePlain(v));
-    return out;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
   const out = {};
-  for (const key in value) if (Object.hasOwn(value, key)) out[key] = clonePlain(value[key]);
+  for (const key in c) {
+    if (!Object.hasOwn(c, key)) continue;
+    const v = c[key];
+    if (v === null || typeof v !== 'object') {
+      out[key] = v;
+    } else if (key === 'owners' && Array.isArray(v)) {
+      const owners = new Array(v.length);
+      for (let i = 0; i < v.length; i++) {
+        const o = v[i];
+        owners[i] = {type: o.type, identifier: o.identifier, classIdentifier: o.classIdentifier};
+      }
+      out[key] = owners;
+    } else if (key === 'prerequisites' && Array.isArray(v)) {
+      out[key] = [...v];
+    } else {
+      out[key] = clonePlain(v);
+    }
+  }
   return out;
+}
+
+function cloneNameSetSummary(set) {
+  const groups = set.groups;
+  const groupsCopy = new Array(groups.length);
+  for (let i = 0; i < groups.length; i++) {
+    groupsCopy[i] = {key: groups[i].key, members: [...groups[i].members]};
+  }
+  return {
+    differences: [...set.differences],
+    warnings: [...set.warnings],
+    key: set.key,
+    name: set.name,
+    members: [...set.members],
+    matches: [...set.matches],
+    groups: groupsCopy,
+    entryCount: set.entryCount,
+    groupCount: set.groupCount
+  };
 }
 
 export class CatalogError extends Error {
   constructor(code, message = code) { super(message); this.name = 'CatalogError'; this.code = code; this.source = 'truesight'; }
 }
-const stable = snapshot => JSON.stringify({
-  records: Object.entries(snapshot.records).sort(([a], [b]) => a.localeCompare(b)),
-  groups: Object.entries(snapshot.groups).sort(([a], [b]) => a.localeCompare(b)),
-  decisions: snapshot.decisions
-});
 
 /** World review with permission-filtered client projections. Dependencies are injected so the algorithm can be
  * tested without Foundry, Quick Insert, a search panel or any name resolver. */
@@ -82,10 +183,12 @@ export class CatalogService {
     try { next = readReview(value); }
     catch (error) {this.rejectReview(value,error); this.invalidate('invalid-review', ['identity','names','review']); return;}
     if (next.revision < this.state.revision) return;
-    if (JSON.stringify(next) === JSON.stringify(this.state) && !this.failure) return;
-    if (next.revision === this.state.revision && next.revision > 0) {
-      this.rejectReview(value,new CatalogError('review-conflict'),'review-conflict');
-      this.invalidate('review-conflict', ['identity','names','review']); return;
+    if (next.revision === this.state.revision) {
+      if (!this.failure && reviewStatesEqual(next, this.state)) return;
+      if (next.revision > 0) {
+        this.rejectReview(value,new CatalogError('review-conflict'),'review-conflict');
+        this.invalidate('review-conflict', ['identity','names','review']); return;
+      }
     }
     this.state = next; this.failure = null; this.rejectedReview = undefined;
     this.invalidate(reason, ['review']);
@@ -110,7 +213,7 @@ export class CatalogService {
     const expectedReview = this.rejectedReview, revision = this.state.revision;
     const next = {...emptyReview(), revision: revision + 1};
     try {
-      const saved = await this.save(structuredClone(next), {revision, reason: 'review-reset', expectedReview});
+      const saved = await this.save(cloneReviewState(next), {revision, reason: 'review-reset', expectedReview});
       if (this.rejectedReview === expectedReview && this.state.revision <= next.revision) this.receive(saved ?? next, 'review-reset');
       return this.getStatus();
     } finally { this.saving = false; }
@@ -148,7 +251,26 @@ export class CatalogService {
     const domains = new Set(changes);
     // Names corroborate identity in risk previews, including candidates which
     // have not yet joined any applied group. Ordinary renames keep previews.
-    if (index && domains.has('names') && (this.state.active && (Object.values(this.state.active.groups).some(g => g.risk)||this.state.active.decisions.length>0) || [...this.previews.values()].some(p => p.options.includeRisk||p.decision))) domains.add('identity');
+    if (index && domains.has('names')) {
+      let needsIdentity = false;
+      if (this.state.active) {
+        if (this.state.active.decisions.length > 0) needsIdentity = true;
+        else {
+          for (const key in this.state.active.groups) {
+            if (Object.hasOwn(this.state.active.groups, key) && this.state.active.groups[key].risk) {
+              needsIdentity = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!needsIdentity) {
+        for (const p of this.previews.values()) {
+          if (p.options.includeRisk || p.decision) { needsIdentity = true; break; }
+        }
+      }
+      if (needsIdentity) domains.add('identity');
+    }
     if (domains.has('sources')) domains.add('identity');
     if (domains.has('access') || domains.has('review') || domains.has('sources') || (domains.has('identity') && affectsNames)) domains.add('names');
     this.generation++;
@@ -194,7 +316,7 @@ export class CatalogService {
     this.waiters.clear(); this.previews.clear(); this.metadataCache = this.currentCache = this.nameReviewCache = null;
   }
 
-  current({fresh = false} = {}) {
+  current({fresh = false, withCatalog = true} = {}) {
     const status = this.assertReadable();
     const index = this.index({fresh});
     const metadata = this.metadataCache;
@@ -216,37 +338,61 @@ export class CatalogService {
       this.currentCache = null;
     }
     const {environment, described} = this.metadataCache;
-    if (!this.currentCache || this.currentCache.revision !== this.state.revision) {
-      this.currentCache = {revision: this.state.revision,
-        data: buildDescribedGroupingCatalog(described, this.state.active, {excluded: this.state.excluded})};
+    let data = null;
+    if (withCatalog) {
+      if (!this.currentCache || this.currentCache.revision !== this.state.revision) {
+        this.currentCache = {revision: this.state.revision,
+          data: buildDescribedGroupingCatalog(described, this.state.active, {excluded: this.state.excluded})};
+      }
+      data = this.currentCache.data;
     }
-    return {status, results: index.results, environment, described, data: this.currentCache.data};
+    return {status, results: index.results, environment, described, data};
   }
 
   read(uuids) {
     const {status, data} = this.current();
     const wanted = uuids ? new Set(uuids.map(uuid => canonicalUuid(uuid))) : null;
     const entries = new Map(), groups = new Map();
+    const activeGroups = this.state.active?.groups;
+    const groupMemberIds = data.groupMemberIds;
     // Construct a public DTO, never return a Quick Insert item, document,
     // search-result wrapper or the underlying persisted snapshot.
     const addEntry = entry => {
-      const group = entry.key && this.state.active?.groups[entry.key];
+      const key = entry.key;
+      const group = key && activeGroups?.[key];
+      const names = entry.names;
+      const tags = entry.tags;
+      const img = entry.img !== undefined ? entry.img : (typeof entry.result.item.img === 'string' ? entry.result.item.img : null);
       entries.set(entry.uuid, {
-        uuid: entry.uuid, documentType: entry.documentType, key: entry.key, type: entry.result.item.subType,
-        img: typeof entry.result.item.img === 'string' ? entry.result.item.img : null,
+        uuid: entry.uuid, documentType: entry.documentType, key, type: entry.subType ?? entry.result.item.subType,
+        img,
         kind: entry.kind, rules: entry.rules, warning: entry.warning, risk: entry.risk,
-        status: entry.key ? 'member' : entry.warning === 'identity' ? 'invalidated'
-          : ['edition','source','spell','context-conflict'].includes(entry.warning) ? 'conflict'
-          : entry.reason==='awaiting-review' ? 'pending' : 'independent',
-        names: [...entry.names], tags: [...entry.tags], srd: entry.srd,
-        reason: group?.reason ?? entry.reason,
+        status: entry.status ?? (key ? 'member' : entry.warning === 'identity' ? 'invalidated'
+          : (entry.warning === 'edition' || entry.warning === 'source' || entry.warning === 'spell' || entry.warning === 'context-conflict') ? 'conflict'
+          : entry.reason === 'awaiting-review' ? 'pending' : 'independent'),
+        names: names.length === 1 ? [names[0]] : names.length === 2 ? [names[0], names[1]] : names.slice(),
+        tags: tags.length === 0 ? [] : tags.length === 1 ? [tags[0]] : tags.slice(),
+        srd: entry.srd,
+        reason: entry.effectiveReason !== undefined ? entry.effectiveReason : (group?.reason ?? entry.reason),
         evidence: {identifier: entry.id, level: entry.level, school: entry.school,
-          context: clonePlain(entry.context), source: clonePlain(entry.source), provider: clonePlain(entry.trace??null)}
+          context: entry.context === null ? null : cloneContext(entry.context),
+          source: cloneSource(entry.source),
+          provider: entry.trace ? clonePlain(entry.trace) : null}
       });
-      if (entry.key && !groups.has(entry.key)) groups.set(entry.key, {
-        key: entry.key, kind: entry.kind, rules: entry.rules, reason: group.reason,
-        risk: entry.risk, members: data.groups.get(entry.key).map(member => member.uuid)
-      });
+      if (key && !groups.has(key)) {
+        let memberIds = groupMemberIds?.get(key);
+        if (memberIds) {
+          memberIds = memberIds.slice();
+        } else {
+          const members = data.groups.get(key);
+          memberIds = new Array(members.length);
+          for (let i = 0; i < members.length; i++) memberIds[i] = members[i].uuid;
+        }
+        groups.set(key, {
+          key, kind: entry.kind, rules: entry.rules, reason: group.reason,
+          risk: entry.risk, members: memberIds
+        });
+      }
     };
     if (wanted && wanted.size < data.entries.size) {
       for (const uuid of wanted) {
@@ -261,15 +407,22 @@ export class CatalogService {
       for (const uuid of wanted ?? []) if (!entries.has(uuid)) entries.set(uuid,
         {uuid, key: null, status: 'not-indexed', warning: null, reason: 'outside-index'});
     }
-    return {...clonePlain(status), changed: data.changed, ...(this.canManage() ? {excludedCount: this.state.excluded.filter(id => data.entries.has(id)).length} : {}), entries, groups};
+    const statusCopy = {...status, ...(status.revisions ? {revisions: {...status.revisions}} : {})};
+    let excludedCount;
+    if (this.canManage()) {
+      let count = 0;
+      for (let i = 0; i < this.state.excluded.length; i++) if (data.entries.has(this.state.excluded[i])) count++;
+      excludedCount = count;
+    }
+    return {...statusCopy, changed: data.changed, ...(excludedCount !== undefined ? {excludedCount} : {}), entries, groups};
   }
 
   readMembership(uuids) {
     const {status, data} = this.current();
     const entries = new Map();
     if (uuids) {
-      for (const raw of uuids) {
-        const uuid = canonicalUuid(raw);
+      for (let i = 0; i < uuids.length; i++) {
+        const uuid = canonicalUuid(uuids[i]);
         const entry = data.entries.get(uuid);
         entries.set(uuid, entry ? {key: entry.key, rules: entry.rules} : {key: null, rules: null});
       }
@@ -288,27 +441,40 @@ export class CatalogService {
     if(previewId!=null&&(!preview||preview.revision!==this.state.revision))throw new CatalogError('preview-stale');
     const snapshot=preview?.snapshot??this.state.active;
     const data=preview?buildDescribedGroupingCatalog(current.described,snapshot,{excluded:preview.exclusion?.excluded??this.state.excluded}):current.data;
-    const keys=new Map([...data.entries].map(([id,entry])=>[id,entry.key]));
-    const decisions=snapshot?.decisions??[];
     const cache=this.nameReviewCache;
     if(!cache||cache.described!==current.described||cache.snapshot!==snapshot||cache.generation!==this.generation||cache.previewId!==previewId) {
-      this.nameReviewCache={described:current.described,snapshot,generation:this.generation,previewId,
+      const keys = new Map();
+      for (const [id, entry] of data.entries) keys.set(id, entry.key);
+      const decisions = snapshot?.decisions ?? [];
+      this.nameReviewCache={described:current.described,snapshot,generation:this.generation,previewId,keys,decisions,
         sets:buildNameSets(current.described,keys,decisions)};
     }
-    return {...current,keys,decisions,sets:this.nameReviewCache.sets};
+    return {...current,keys:this.nameReviewCache.keys,decisions:this.nameReviewCache.decisions,sets:this.nameReviewCache.sets};
   }
 
   readNameReview({previewId}={}) {
     const {sets}=this.nameReviewContext(previewId);
-    return structuredClone({sets,count:sets.length,entries:new Set(sets.flatMap(set=>set.members)).size,previewId:previewId??null});
+    const uniqueEntries = new Set();
+    const copiedSets = new Array(sets.length);
+    for (let i = 0; i < sets.length; i++) {
+      const set = sets[i];
+      copiedSets[i] = cloneNameSetSummary(set);
+      for (let j = 0; j < set.members.length; j++) uniqueEntries.add(set.members[j]);
+    }
+    return {sets: copiedSets, count: copiedSets.length, entries: uniqueEntries.size, previewId: previewId ?? null};
   }
 
   readNameSet(key,{previewId,offset=0,limit=25}={}) {
     if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)throw new CatalogError('invalid-options');
     const {sets,described,keys,decisions}=this.nameReviewContext(previewId),set=sets.find(s=>s.key===key);
     if(!set)throw new CatalogError('name-set-unavailable');
-    return structuredClone({...set,...nameSetPairs(set,described,keys,decisions,{offset,limit}),
-      evidence:Object.fromEntries(set.members.map(id=>{const e=described.get(id);return [id,{names:e.nameEvidence,fields:comparisonFields(e),warning:e.warning}];}))});
+    const evidence = {};
+    for (let i = 0; i < set.members.length; i++) {
+      const id = set.members[i];
+      const e = described.get(id);
+      evidence[id] = {names: clonePlain(e.nameEvidence), fields: comparisonFields(e), warning: e.warning};
+    }
+    return {...cloneNameSetSummary(set), ...clonePlain(nameSetPairs(set,described,keys,decisions,{offset,limit})), evidence};
   }
 
   async loadRuleEvidence(uuids) {
@@ -331,12 +497,12 @@ export class CatalogService {
     this.assertManager();
     const {described}=this.current();
     return (this.state.active?.decisions??[]).filter(d=>d.members.every(id=>described.has(id)))
-      .map(d=>({key:d.key,kind:d.kind,reason:d.reason,members:[...d.members],sides:structuredClone(d.sides),current:decisionCurrent(d,described)}));
+      .map(d=>({key:d.key,kind:d.kind,reason:d.reason,members:[...d.members],sides:d.sides?[[...d.sides[0]],[...d.sides[1]]]:null,current:decisionCurrent(d,described)}));
   }
 
   makeNameRevocation(request,{fresh=false}={}) {
     if(Object.keys(request).some(k=>!['kind','key'].includes(k))||typeof request.key!=='string')throw new CatalogError('invalid-decision');
-    const {described}=this.current({fresh}),snapshot=structuredClone(this.state.active);
+    const {described}=this.current({fresh}),snapshot=cloneSnapshot(this.state.active);
     const decision=snapshot?.decisions.find(d=>d.key===request.key);
     if(!decision||decision.members.some(id=>!described.has(id)))throw new CatalogError('name-set-unavailable');
     snapshot.decisions=snapshot.decisions.filter(d=>d.key!==request.key);
@@ -373,10 +539,14 @@ export class CatalogService {
     const evidence=Object.fromEntries(members.map(id=>[id,decisionEvidence(described.get(id))]));
     if(Object.values(evidence).some(value=>value.length>12000))throw new CatalogError('decision-size');
     let snapshot;
-    if(this.state.active)snapshot=structuredClone(this.state.active);
+    if(this.state.active)snapshot=cloneSnapshot(this.state.active);
     else {
       snapshot=calculateDescribedGrouping(described,{excluded:this.state.excluded});snapshot.groups=Object.create(null);
-      for(const record of Object.values(snapshot.records)){record.key=null;record.reason=record.warning??'awaiting-review';}
+      for(const uuid in snapshot.records){
+        if(!Object.hasOwn(snapshot.records,uuid))continue;
+        const record=snapshot.records[uuid];
+        record.key=null;record.reason=record.warning??'awaiting-review';
+      }
     }
     for(const id of members){const entry=described.get(id);if(!snapshot.records[id])snapshot.records[id]={fingerprint:entry.fingerprint,nameFingerprint:null,key:null,warning:entry.warning,reason:entry.warning??'awaiting-review'};}
     // Preserve unobserved decisions, replace only the exact pair or same-group
@@ -399,14 +569,18 @@ export class CatalogService {
     const clues=[{left,right,...comparePair(described.get(left),described.get(right))}];
     const entries=decision.members.map(uuid=>({uuid,fields:comparisonFields(described.get(uuid)),warning:described.get(uuid).warning}));
     const fields=Object.keys(entries[0].fields).filter(field=>new Set(entries.map(e=>JSON.stringify(e.fields[field]))).size>1);
-    return this.storePreview(snapshot,{}, {request:structuredClone(request),members:decision.members,sides:structuredClone(decision.sides),
+    return this.storePreview(snapshot,{}, {request:clonePlain(request),members:decision.members,sides:decision.sides?[[...decision.sides[0]],[...decision.sides[1]]]:null,
       reason:decision.reason,clues,comparison:{fields,entries}});
   }
 
   makeSnapshot({includeRisk = false} = {}, {fresh = false} = {}) {
-    const {described} = this.current({fresh});
-    const snapshot=mergeReviewSnapshot(this.state.active, calculateDescribedGrouping(described, {excluded: this.state.excluded}, {includeRisk}));
-    return applyNameDecisions(snapshot,described,this.state.active?.decisions??[],this.state.excluded);
+    const {described} = this.current({fresh, withCatalog: false});
+    const snapshot = mergeReviewSnapshot(
+      this.state.active,
+      calculateDescribedGrouping(described, {excluded: this.state.excluded}, {includeRisk}),
+      {mutateCalculated: true}
+    );
+    return applyNameDecisions(snapshot, described, this.state.active?.decisions ?? [], this.state.excluded);
   }
 
   preview(options = {}) {
@@ -453,45 +627,106 @@ export class CatalogService {
 
   previewExclusion(request) {
     const exclusion = this.makeExclusion(request);
-    return this.storePreview(structuredClone(this.state.active), {}, null, exclusion);
+    return this.storePreview(cloneSnapshot(this.state.active), {}, null, exclusion);
   }
 
   effectiveSnapshot(snapshot, excluded) {
     const {described} = this.current();
     const data = buildDescribedGroupingCatalog(described, snapshot, {excluded});
-    return {records: Object.fromEntries([...data.entries].map(([id, e]) => [id, {key: e.key, reason: e.reason}])),
-      groups: Object.fromEntries([...data.groups].map(([key, entries]) => [key,
-        {...snapshot.groups[key], members: entries.map(e => e.uuid)}]))};
+    const records = {};
+    for (const [id, e] of data.entries) records[id] = {key: e.key, reason: e.reason};
+    const groups = {};
+    for (const [key, entries] of data.groups) {
+      const memberIds = new Array(entries.length);
+      for (let i = 0; i < entries.length; i++) memberIds[i] = entries[i].uuid;
+      groups[key] = {...snapshot.groups[key], members: memberIds};
+    }
+    return {records, groups};
   }
 
   storePreview(snapshot,options,decision=null,exclusion=null) {
     const id = String(++this.serial);
     // Only a bounded set of open previews lives in memory.
     if (this.previews.size >= 8) this.previews.delete(this.previews.keys().next().value);
-    this.previews.set(id, {snapshot, options: structuredClone(options), revision: this.state.revision,decision,exclusion});
-    const names = new Map(this.current().results.map(({item}) => [canonicalUuid(item), item.name]));
+    this.previews.set(id, {snapshot, options: {...options}, revision: this.state.revision, decision, exclusion});
+    const results = this.current().results;
+    const names = new Map();
+    for (let i = 0; i < results.length; i++) {
+      const item = results[i].item;
+      names.set(canonicalUuid(item), item.name);
+    }
     const projected = exclusion ? this.effectiveSnapshot(snapshot, exclusion.excluded) : snapshot;
     const before = exclusion ? this.effectiveSnapshot(this.state.active, this.state.excluded) : this.state.active;
-    return {id, ...this.getStatus(), decision:structuredClone(decision), exclusion: exclusion ? structuredClone({request:exclusion.request,
-      members:exclusion.members,beforeMembers:exclusion.beforeMembers,afterMembers:exclusion.afterMembers,restored:exclusion.restored}) : null,
-      retained: Object.keys(snapshot?.records??{}).filter(uuid => !names.has(uuid)).length, diff: groupingDiff(before, projected),
-      groups: Object.entries(projected.groups).map(([key, group]) => ({key, ...group, members: group.members.map(uuid => ({uuid, name: names.get(uuid)}))})),
-      independent: Object.entries(projected.records).filter(([, record]) => !record.key)
-        .map(([uuid, record]) => ({uuid, name: names.get(uuid), reason: record.reason}))};
+    let retained = 0;
+    const snapRecords = snapshot?.records;
+    if (snapRecords) {
+      for (const uuid in snapRecords) if (Object.hasOwn(snapRecords, uuid) && !names.has(uuid)) retained++;
+    }
+    const groups = [];
+    const projGroups = projected.groups;
+    for (const key in projGroups) {
+      if (!Object.hasOwn(projGroups, key)) continue;
+      const group = projGroups[key];
+      const memberObjs = new Array(group.members.length);
+      for (let i = 0; i < group.members.length; i++) {
+        const uuid = group.members[i];
+        memberObjs[i] = {uuid, name: names.get(uuid)};
+      }
+      groups.push({key, ...group, members: memberObjs});
+    }
+    const independent = [];
+    const projRecords = projected.records;
+    for (const uuid in projRecords) {
+      if (!Object.hasOwn(projRecords, uuid)) continue;
+      const record = projRecords[uuid];
+      if (!record.key) independent.push({uuid, name: names.get(uuid), reason: record.reason});
+    }
+    return {
+      id, ...this.getStatus(),
+      decision: decision ? clonePlain(decision) : null,
+      exclusion: exclusion ? {
+        request: {...exclusion.request},
+        members: [...exclusion.members],
+        beforeMembers: [...exclusion.beforeMembers],
+        afterMembers: [...exclusion.afterMembers],
+        restored: exclusion.restored
+      } : null,
+      retained,
+      diff: groupingDiff(before, projected),
+      groups,
+      independent
+    };
   }
 
-  async commit(active, excluded, previous = {active: this.state.active, excluded: this.state.excluded}, reason = 'review') {
+  async commit(active, excluded, previous, reason = 'review') {
     this.assertPublisher();
     if (this.saving) throw new CatalogError('save-in-progress');
     this.saving = true;
     try {
       const revision = this.state.revision;
+      let resolvedPrevious = previous;
+      if (resolvedPrevious === undefined) {
+        const same = this.state.active !== null && active !== null && (
+          active === this.state.active
+          || (active.includeRisk === this.state.active.includeRisk
+            && active.version === this.state.active.version
+            && active.ruleVersion === this.state.active.ruleVersion
+            && snapshotsEqual(active, this.state.active))
+        );
+        resolvedPrevious = same
+          ? {active: null, sameActive: true, excluded: this.state.excluded}
+          : {active: this.state.active, excluded: this.state.excluded};
+      }
       const next = readReview({schemaVersion: 1, revision: revision + 1, active,
-        excluded: [...new Set(excluded)], previous});
-      const saved = await this.save(structuredClone(next), {revision, reason});
+        excluded: [...new Set(excluded)], previous: resolvedPrevious});
+      const saved = await this.save(cloneReviewState(next), {revision, reason});
       // Runtime onChange may already have installed the committed value.
       // Never restore a stale asynchronous completion over a later revision.
-      if (this.state.revision <= next.revision) this.receive(saved ?? next, reason);
+      const receipt = saved ?? next;
+      if (this.state.revision === next.revision && !this.failure && reviewStatesEqual(receipt, this.state)) {
+        return this.getStatus();
+      }
+      if (this.state.revision <= next.revision) this.receive(receipt, reason);
       return this.getStatus();
     } finally { this.saving = false; }
   }
@@ -514,7 +749,7 @@ export class CatalogService {
       try {expected=preview.decision?this.makeNameDecision(preview.decision.request,{fresh:true}):this.makeSnapshot(preview.options,{fresh:true});}
       catch(error) {if(!preview.decision||!(error instanceof CatalogError))throw error;throw new CatalogError('preview-stale');}
     }
-    if (!preview || preview.revision !== this.state.revision || stable(expected) !== stable(preview.snapshot)) {
+    if (!preview || preview.revision !== this.state.revision || !expected || !snapshotsEqual(expected, preview.snapshot)) {
       throw new CatalogError('preview-stale', 'The index or review changed; preview again');
     }
     return this.commit(preview.snapshot, this.state.excluded, undefined, 'apply');
@@ -524,7 +759,8 @@ export class CatalogService {
     this.assertPublisher();
     this.assertReadable();
     if (!this.state.previous) return this.getStatus();
-    return this.commit(this.state.previous.active, this.state.previous.excluded, null, 'undo');
+    const nextActive = this.state.previous.sameActive ? this.state.active : this.state.previous.active;
+    return this.commit(nextActive, this.state.previous.excluded, null, 'undo');
   }
 
 }

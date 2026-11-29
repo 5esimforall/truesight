@@ -25,14 +25,20 @@ export function permitted(item, game) {
   const uuid = item?.uuid ?? '';
   const packId = compendiumPackId(item);
   if (packId) return game.packs.get(packId)?.visible === true;
-  const parts = uuid.split('.');
-  if (parts[0] === 'Item') return game.items?.get(parts[1])?.visible === true;
-  if (parts[0] === 'Actor') {
-    const actor = game.actors?.get(parts[1]);
-    return parts.length > 2 ? actor?.testUserPermission(game.user, 'OBSERVER') === true : actor?.visible === true;
+  const dot1 = uuid.indexOf('.');
+  if (dot1 > 0) {
+    const type = uuid.slice(0, dot1);
+    const rest = dot1 + 1;
+    const dot2 = uuid.indexOf('.', rest);
+    const docId = dot2 >= 0 ? uuid.slice(rest, dot2) : uuid.slice(rest);
+    if (type === 'Item') return game.items?.get(docId)?.visible === true;
+    if (type === 'Actor') {
+      const actor = game.actors?.get(docId);
+      return dot2 >= 0 ? actor?.testUserPermission(game.user, 'OBSERVER') === true : actor?.visible === true;
+    }
+    const collection = game.collections?.get(type);
+    if (collection) return collection.get(docId)?.visible === true;
   }
-  const collection=game.collections?.get(parts[0]);
-  if (collection) return collection.get(parts[1])?.visible === true;
   // Importer records are already limited by QI; missing identity metadata
   // keeps them independent with a specific diagnostic.
   return uuid.startsWith('@');
@@ -68,8 +74,13 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     build:async isCurrent=>{
       if(service.disposed||!quickInsert()?.hasIndex)return;
       // Never pass records outside this client's visible index to a provider.
-      const rows=quickInsert().search('',()=>true,Number.MAX_SAFE_INTEGER).filter(({item})=>permitted(item,game));
-      const changed=await external.refresh(rows.map(row=>row.item));
+      const rows = quickInsert().search('', () => true, Number.MAX_SAFE_INTEGER);
+      const visibleItems = [];
+      for (let i = 0; i < rows.length; i++) {
+        const item = rows[i].item;
+        if (permitted(item, game)) visibleItems.push(item);
+      }
+      const changed = await external.refresh(visibleItems);
       if(changed&&isCurrent()&&!service.disposed)service.invalidate('provider-ready',['identity','names']);
     }
   });
@@ -105,6 +116,7 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
     for (const field of fields) if (!config[type].compendiumIndexFields.includes(field)) config[type].compendiumIndexFields.push(field);
   }
   let indexed, visible, indexRevision = -1, indexIdentity, dirtyUuids = null, lastDirty = null;
+  let rowPackIds = null, uniquePackIds = null, nonPackIndices = null, packVis = null, nonPackVis = null;
   const indexStatus = () => {
     if (!game.modules.get('quick-insert')?.active) return {status: 'unavailable', reason: 'quick-insert-inactive'};
     if (!game.user.isGM && game.settings.get('quick-insert', 'gmOnly')) return {status: 'unavailable', reason: 'quick-insert-gm-only'};
@@ -128,12 +140,58 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
         indexRevision = service.revisions.index; indexIdentity = identity; visible = null;
         lastDirty = dirtyUuids;
         dirtyUuids = new Set();
+        rowPackIds = new Array(indexed.length);
+        uniquePackIds = [];
+        nonPackIndices = [];
+        const seenPacks = new Set();
+        for (let i = 0; i < indexed.length; i++) {
+          const packId = compendiumPackId(indexed[i].item);
+          rowPackIds[i] = packId;
+          if (packId) {
+            if (!seenPacks.has(packId)) { seenPacks.add(packId); uniquePackIds.push(packId); }
+          } else {
+            nonPackIndices.push(i);
+          }
+        }
+        packVis = new Map();
+        nonPackVis = [];
       } else {
         lastDirty = new Set();
       }
-      // A cached index never substitutes for current permission checks. A
-      // permission change without a completion hook still changes the cache key.
-      const next = indexed.filter(({item}) => permitted(item, game));
+      // A cached index never substitutes for current permission checks. Verify
+      // current visibility of every referenced pack and non-pack record first.
+      if (visible !== null) {
+        let unchanged = true;
+        for (let i = 0; i < uniquePackIds.length; i++) {
+          const packId = uniquePackIds[i];
+          if ((game.packs.get(packId)?.visible === true) !== packVis.get(packId)) { unchanged = false; break; }
+        }
+        if (unchanged) {
+          for (let i = 0; i < nonPackIndices.length; i++) {
+            if (permitted(indexed[nonPackIndices[i]].item, game) !== nonPackVis[i]) { unchanged = false; break; }
+          }
+        }
+        if (unchanged) {
+          return {status: 'ready', results: visible, revision: visible, dirty: lastDirty, full: lastDirty === null};
+        }
+      }
+      for (let i = 0; i < uniquePackIds.length; i++) {
+        const packId = uniquePackIds[i];
+        packVis.set(packId, game.packs.get(packId)?.visible === true);
+      }
+      const nonPackAllow = nonPackIndices.length ? new Uint8Array(indexed.length) : null;
+      nonPackVis = new Array(nonPackIndices.length);
+      for (let i = 0; i < nonPackIndices.length; i++) {
+        const idx = nonPackIndices[i];
+        const allow = permitted(indexed[idx].item, game);
+        nonPackVis[i] = allow;
+        if (allow) nonPackAllow[idx] = 1;
+      }
+      const next = [];
+      for (let i = 0; i < indexed.length; i++) {
+        const packId = rowPackIds[i];
+        if (packId ? packVis.get(packId) : nonPackAllow[i]) next.push(indexed[i]);
+      }
       if (!visible || visible.length !== next.length || visible.some((row, i) => row !== next[i])) visible = next;
       return {status: 'ready', results: visible, revision: visible, dirty: lastDirty, full: lastDirty === null};
     },
@@ -243,6 +301,6 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       // QI may return while another build runs. Its completion hook owns ready.
     } catch (error) { indexing = false; failure = String(error); service.invalidate('index-failed'); }
   };
-  service.destroy = () => { providerQueue.stop(); external.stop(); publisher.destroy(); service.dispose(); indexed = visible = null; for (const [name, id] of subscriptions) hooks.off(name, id); };
+  service.destroy = () => { providerQueue.stop(); external.stop(); publisher.destroy(); service.dispose(); indexed = visible = rowPackIds = uniquePackIds = nonPackIndices = packVis = nonPackVis = null; for (const [name, id] of subscriptions) hooks.off(name, id); };
   return service;
 }

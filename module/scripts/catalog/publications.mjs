@@ -8,11 +8,18 @@
 /** @typedef {import('../../../types/api-v1.d.ts').SourceEnvironment} SourceEnvironment */
 import { PUBLICATIONS } from "../../data/publications.mjs";
 
+const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
+const PARSE_CACHE_LIMIT = 4096;
+
 /** @param {unknown} value */
 const text = value => typeof value === "string" ? value.trim() : "";
 /** @param {unknown} value */
-export const publicationKey = value => text(value).normalize("NFKD").replace(/\p{M}/gu, "")
-  .toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+export const publicationKey = value => {
+  const s = text(value);
+  if (!s) return "";
+  if (PRINTABLE_ASCII.test(s)) return s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+};
 /** @param {unknown} value */
 export const isVersionNumber = value => /^(?:v\s*)?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i.test(text(value));
 /** @param {any} collection @returns {any[]} */
@@ -54,7 +61,18 @@ export class PublicationCatalog {
     this.searchTerms = new Map();
     /** @type {Set<string>} */
     this.declaredIdentities = new Set();
+    /** @type {Map<string, readonly ParsedCitation[]>} */
+    this._parseCache = new Map();
+    /** @type {Map<string, readonly ParsedCitation[]>} */
+    this._parseExternalCache = new Map();
+    /** @type {number} */
+    this._version = 0;
     for (const record of records) this.add(record);
+  }
+  _clearParseCaches() {
+    this._version++;
+    if (this._parseCache.size) this._parseCache.clear();
+    if (this._parseExternalCache.size) this._parseExternalCache.clear();
   }
   /**
    * @param {unknown} alias
@@ -70,6 +88,7 @@ export class PublicationCatalog {
     let termSet = this.searchTerms.get(id);
     if (!termSet) { termSet = new Set(); this.searchTerms.set(id, termSet); }
     termSet.add(text(alias));
+    this._clearParseCaches();
   }
   /**
    * @param {PublicationInput | null | undefined} input
@@ -98,6 +117,7 @@ export class PublicationCatalog {
     const generated = input.family ? [] : titleAliases(input.title);
     for (const alias of [id, input.label, input.title, ...array(input.aliases), ...generated, ...array(input.familyAliases)]) this.addAlias(alias, id);
     for (const code of array(input.externalCodes)) this.addAlias(code, id, this.externalCodes);
+    this._clearParseCaches();
     return record;
   }
   /**
@@ -107,8 +127,15 @@ export class PublicationCatalog {
    */
   lookup(value, { external = false } = {}) {
     const key = publicationKey(value);
-    const ids = (external && this.externalCodes.get(key)) || this.aliases.get(key) || new Set();
-    return [...ids].map(id => this.records.get(id)).filter(/** @returns {record is PublicationRecord} */ record => Boolean(record));
+    const ids = (external && this.externalCodes.get(key)) || this.aliases.get(key);
+    if (!ids || !ids.size) return [];
+    /** @type {PublicationRecord[]} */
+    const out = [];
+    for (const id of ids) {
+      const record = this.records.get(id);
+      if (record) out.push(record);
+    }
+    return out;
   }
   /** @param {string} id @returns {string[]} */
   termsFor(id) { return [...this.searchTerms.get(id) ?? []]; }
@@ -134,6 +161,7 @@ export class PublicationCatalog {
         if (publicationKey(record.title) === publicationKey(code)) {
           record = Object.freeze({ ...record, title: text(title) });
           this.records.set(record.id, record);
+          this._clearParseCaches();
         } else {
           const id = `${publicationKey(code)}:${publicationKey(title)}`;
           this.add({ id, label: text(abbreviation) || code, title, year, aliases: [code], externalCodes: external ? [code] : [] });
@@ -197,6 +225,57 @@ export function buildPublicationCatalog(environment = {}) {
 
 export const DEFAULT_PUBLICATION_CATALOG = new PublicationCatalog();
 
+/**
+ * @param {string} raw
+ * @param {import('../../../types/api-v1.d.ts').PublicationCatalogInstance} catalog
+ * @param {LookupOptions} options
+ * @returns {ParsedCitation[]}
+ */
+function computeCitations(raw, catalog, options) {
+  const direct = catalog.lookup(raw, options);
+  if (direct.length) return [{ raw, text: raw, page: "", candidates: direct }];
+  // Strip Chinese trailing page notation before splitting on its comma.
+  const chinese = raw.match(/[,，\s]*第\s*([\d\s,，;；\-–—]+)\s*页\s*$/u);
+  const body = chinese ? raw.slice(0, chinese.index).trim() : raw;
+  const pieces = body.split(/\s*[/;,，；]\s*(?=[^\d\s])/u);
+  const out = new Array(pieces.length);
+  for (let index = 0; index < pieces.length; index++) {
+    const piece = pieces[index];
+    const pageMatch = piece.match(/\s*(?:\b(?:pg\.?|pp?\.?|pages?)\s*)\s*([\d][\d\s,，;；\-–—]*)\s*$/iu);
+    const name = (pageMatch ? piece.slice(0, pageMatch.index) : piece).trim().replace(/[.,，;；]+$/, "").trim();
+    out[index] = {
+      raw: piece,
+      text: name,
+      page: pageMatch?.[1]?.trim() || (index === pieces.length - 1 ? chinese?.[1]?.trim() || "" : ""),
+      candidates: catalog.lookup(name, options)
+    };
+  }
+  return out;
+}
+
+/**
+ * Shared read-only citation lookup cached per catalog instance.
+ * Callers must not mutate the returned array or citation candidates.
+ * @param {unknown} value
+ * @param {import('../../../types/api-v1.d.ts').PublicationCatalogInstance} [catalog]
+ * @param {LookupOptions} [options]
+ * @returns {readonly ParsedCitation[]}
+ */
+export function parseCitationsCached(value, catalog = DEFAULT_PUBLICATION_CATALOG, options = {}) {
+  const raw = text(value);
+  if (!raw) return [];
+  const cache = catalog instanceof PublicationCatalog
+    ? (options.external ? catalog._parseExternalCache : catalog._parseCache)
+    : null;
+  if (cache) {
+    const cached = cache.get(raw);
+    if (cached !== undefined) return cached;
+  }
+  const computed = computeCitations(raw, catalog, options);
+  if (cache && cache.size < PARSE_CACHE_LIMIT) cache.set(raw, computed);
+  return computed;
+}
+
 /** Split bibliography punctuation only when it introduces a new non-numeric
  * citation. Commas/semicolons between page numbers stay with their book. */
 /**
@@ -206,17 +285,12 @@ export const DEFAULT_PUBLICATION_CATALOG = new PublicationCatalog();
  * @returns {ParsedCitation[]}
  */
 export function parseCitations(value, catalog = DEFAULT_PUBLICATION_CATALOG, options = {}) {
-  const raw = text(value);
-  if (!raw) return [];
-  const direct = catalog.lookup(raw, options);
-  if (direct.length) return [{ raw, text: raw, page: "", candidates: direct }];
-  // Strip Chinese trailing page notation before splitting on its comma.
-  const chinese = raw.match(/[,，\s]*第\s*([\d\s,，;；\-–—]+)\s*页\s*$/u);
-  const body = chinese ? raw.slice(0, chinese.index).trim() : raw;
-  const pieces = body.split(/\s*[/;,，；]\s*(?=[^\d\s])/u);
-  return pieces.map((piece, index) => {
-    const pageMatch = piece.match(/\s*(?:\b(?:pg\.?|pp?\.?|pages?)\s*)\s*([\d][\d\s,，;；\-–—]*)\s*$/iu);
-    const name = (pageMatch ? piece.slice(0, pageMatch.index) : piece).trim().replace(/[.,，;；]+$/, "").trim();
-    return { raw: piece, text: name, page: pageMatch?.[1]?.trim() || (index === pieces.length - 1 ? chinese?.[1]?.trim() || "" : ""), candidates: catalog.lookup(name, options) };
-  });
+  const cached = parseCitationsCached(value, catalog, options);
+  if (!cached.length) return [];
+  const copy = new Array(cached.length);
+  for (let i = 0; i < cached.length; i++) {
+    const c = cached[i];
+    copy[i] = { raw: c.raw, text: c.text, page: c.page, candidates: [...c.candidates] };
+  }
+  return copy;
 }

@@ -1,4 +1,5 @@
 import {validIdentifier} from '../catalog/item-identity.mjs';
+import {clonePlain} from '../catalog/state.mjs';
 const key=value=>typeof value==='string'?value.normalize('NFKC').trim().toLowerCase():'';
 const english=entity=>[entity?.ENG_name,entity?.name].find(value=>typeof value==='string'&&/^[A-Za-z][A-Za-z\d '\u2019:(),.&!+/-]*$/.test(value))??null;
 const slug=entity=>validIdentifier(key(english(entity)).replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''));
@@ -22,7 +23,8 @@ export function createPlutoniumCnProvider({module,capabilities}) {
     stop(){stopped=true;epoch++;records=new Map();loading=false;},
     async refresh(items) {
       if(stopped)return false;
-      const turn=++epoch,references=items.map(item=>({item,ref:cnReference(item)})).filter(row=>row.ref);
+      const turn=++epoch,references=[];
+      for(let i=0;i<items.length;i++){const item=items[i],ref=cnReference(item);if(ref)references.push({item,ref});}
       const active=module()?.active===true,api=capabilities();
       const usable=active&&typeof api.loader?.pCacheAndGet==='function'&&typeof api.data?.proxy?.unpackUid==='function'
         &&typeof api.urls?.URL_TO_HASH_BUILDER?.['classes.html']==='function';
@@ -31,7 +33,7 @@ export function createPlutoniumCnProvider({module,capabilities}) {
       if(!loading)return true;
       const cache=new Map(),next=new Map();
       const load=(page,source,hash)=>{
-        const id=JSON.stringify([page,source,hash]);
+        const id=`${page}\0${source}\0${hash}`;
         if(!cache.has(id))cache.set(id,Promise.resolve().then(()=>api.loader.pCacheAndGet(page,source,hash,{isCopy:true})));
         return cache.get(id);
       };
@@ -65,7 +67,7 @@ export function createPlutoniumCnProvider({module,capabilities}) {
           if(entity.prerequisite||entity.prerequisites)throw Error('provider-identity');
           next.set(item.uuid,{status:'ready',identifier,rules,context,originalName:english(entity),
             type:ref.tag==='class'?'class':'feat',trace:{provider:'plutonium-cn',...ref,ownerName:english(child??parent),ownerSource:(child??parent).source,edition:parent.edition},
-            ruleEntries:structuredClone(entity.entries??[]),page:entity.page??null});
+            ruleEntries:clonePlain(entity.entries??[]),page:entity.page??null});
         }catch(error){next.set(item.uuid,{status:'failed',warning:error.message==='provider-identity'?'provider-identity':'provider-unavailable',trace:{provider:'plutonium-cn',...ref}});}
       }};
       await Promise.all(Array.from({length:Math.min(8,references.length)},worker));

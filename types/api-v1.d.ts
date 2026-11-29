@@ -145,12 +145,16 @@ export interface SourceEnvironment {
   } | null;
   sourceCatalog?: PublicationCatalogInstance;
   sourceCache?: WeakMap<object, IdentifiedSource>;
+  packMetaCache?: Map<string, unknown>;
+  sourceTupleCache?: { version: number; map: Map<string, IdentifiedSource> };
   [key: string]: unknown;
 }
 
 export interface PreparedSourceEnvironment extends SourceEnvironment {
   sourceCatalog: PublicationCatalogInstance;
   sourceCache: WeakMap<object, IdentifiedSource>;
+  packMetaCache?: Map<string, unknown>;
+  sourceTupleCache?: { version: number; map: Map<string, IdentifiedSource> };
 }
 
 export interface SourceItemInput {
@@ -383,6 +387,7 @@ export interface ReviewSnapshot {
 
 export interface ReviewUndoState {
   active: ReviewSnapshot | null;
+  sameActive?: boolean;
   excluded: string[];
 }
 

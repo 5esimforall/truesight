@@ -1,4 +1,5 @@
 import {catalog} from '../catalog/api.mjs';
+import {clonePlain} from '../catalog/state.mjs';
 import {effectiveActorType, isNonCharacterActor} from '../changes.mjs';
 import {GROUP_FIELDS, loadGrouping} from './groups.mjs';
 import {TRANSLATION_MODULE} from './translations.mjs';
@@ -19,29 +20,21 @@ function rowActorType(row) {
 }
 
 const HAN = /\p{Script=Han}/u;
+const BASE_METADATA_FIELDS = ['_id', 'uuid', 'name', 'type', 'originalName'];
+const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
 
-function clonePlain(value) {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i++) out[i] = clonePlain(value[i]);
-    return out;
+function compileFieldPaths(fields) {
+  const paths = new Set(BASE_METADATA_FIELDS);
+  for (let i = 0; i < fields.length; i++) paths.add(fields[i]);
+  const compiled = [];
+  for (const path of paths) {
+    const keys = path.split('.');
+    for (let i = 0; i < keys.length; i++) {
+      if (FORBIDDEN_SEGMENTS.has(keys[i])) throw new TypeError('Invalid metadata field');
+    }
+    compiled.push(keys);
   }
-  if (value instanceof Map) {
-    const out = new Map();
-    for (const [k, v] of value) out.set(k, clonePlain(v));
-    return out;
-  }
-  if (value instanceof Set) {
-    const out = new Set();
-    for (const v of value) out.add(clonePlain(v));
-    return out;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
-  const out = {};
-  for (const key in value) if (Object.hasOwn(value, key)) out[key] = clonePlain(value[key]);
-  return out;
+  return compiled;
 }
 
 function cloneCorpusData(data) {
@@ -81,16 +74,23 @@ function cloneCorpusData(data) {
 
 // Copy only requested metadata, never retain live Documents or mutable pack
 // indexes. Each consumer receives its own copy, including nested flags.
-function metadata(row, fields) {
+function metadata(row, compiledPaths) {
   const result = {};
-  for (const path of new Set(['_id', 'uuid', 'name', 'type', 'originalName', ...fields])) {
-    const keys = path.split('.');
-    if (keys.some(key => ['__proto__', 'prototype', 'constructor'].includes(key))) throw new TypeError('Invalid metadata field');
-    const value = keys.reduce((current, key) => current?.[key], row);
+  for (let i = 0; i < compiledPaths.length; i++) {
+    const keys = compiledPaths[i];
+    const len = keys.length;
+    let value = row;
+    for (let j = 0; j < len; j++) {
+      value = value?.[keys[j]];
+      if (value === undefined) break;
+    }
     if (value === undefined) continue;
     let target = result;
-    for (const key of keys.slice(0, -1)) target = target[key] ??= {};
-    target[keys.at(-1)] = typeof value === 'object' && value !== null ? clonePlain(value) : value;
+    for (let j = 0; j < len - 1; j++) {
+      const key = keys[j];
+      target = target[key] ??= {};
+    }
+    target[keys[len - 1]] = typeof value === 'object' && value !== null ? clonePlain(value) : value;
   }
   const actorType = rowActorType(row);
   if (actorType) result.actorType = actorType;
@@ -102,8 +102,13 @@ async function readPackIndexes(packs, fields = []) {
   // Foundry Collection iterates values by default, unlike Map. Keep one
   // explicit entry snapshot for both index reads and translation sources.
   const entries = [...packs.entries()];
-  const visible = entries.filter(([, pack]) => pack.visible && pack.documentName === 'Item');
+  const visible = [];
+  for (let i = 0; i < entries.length; i++) {
+    const [, pack] = entries[i];
+    if (pack.visible && pack.documentName === 'Item') visible.push(entries[i]);
+  }
   const requested = [...new Set([...GROUP_FIELDS, 'flags.babele.originalName', ...fields])];
+  const compiled = compileFieldPaths(requested);
   // Bound concurrency and read each visible pack only once in this snapshot.
   for (let i = 0; i < visible.length; i += 8) {
     const batch = await Promise.allSettled(visible.slice(i, i + 8).map(async ([id, pack]) => {
@@ -111,7 +116,13 @@ async function readPackIndexes(packs, fields = []) {
         if (!pack.visible) throw new Error('Pack access revoked');
         const index = await pack.getIndex({fields: requested});
         if (!index || typeof index.values !== 'function') throw new TypeError('Expected a pack index');
-        indexes.set(id, new Map([...index.values()].map((row, i) => [row._id ?? i, metadata(row, requested)])));
+        const packMap = new Map();
+        let idx = 0;
+        for (const row of index.values()) {
+          packMap.set(row._id ?? idx, metadata(row, compiled));
+          idx++;
+        }
+        indexes.set(id, packMap);
       } catch (cause) {
         throw Object.assign(new Error('Index unavailable', {cause}), {source: id});
       }
@@ -120,10 +131,14 @@ async function readPackIndexes(packs, fields = []) {
     if (failed) throw failed.reason;
   }
   // Translation ID recovery must use this snapshot, never a stale pack.index.
-  const sources = new Map(entries.map(([id, pack]) => [id, {
-    visible: pack.visible, documentName: pack.documentName, index: indexes.get(id)
-  }]));
-  return {indexes, sources, visibleIds: visible.map(([id]) => id), requested};
+  const sources = new Map();
+  for (let i = 0; i < entries.length; i++) {
+    const [id, pack] = entries[i];
+    sources.set(id, {visible: pack.visible, documentName: pack.documentName, index: indexes.get(id)});
+  }
+  const visibleIds = new Array(visible.length);
+  for (let i = 0; i < visible.length; i++) visibleIds[i] = visible[i][0];
+  return {indexes, sources, visibleIds, requested, compiled};
 }
 
 /**
@@ -137,10 +152,12 @@ export async function readCorpus({packs, loadTitleIndex, loadGrouping, localItem
   } catch (cause) {
     throw Object.assign(new Error('Grouping unavailable', {cause}), {source: 'truesight'});
   }
-  const {indexes, sources, visibleIds, requested} = await readPackIndexes(packs, fields);
+  const {indexes, sources, visibleIds, compiled} = await readPackIndexes(packs, fields);
   const titleIndex = await loadTitleIndex();
   if (visibleIds.some(id => !packs.get(id)?.visible)) throw Object.assign(new Error('Permissions changed while reading indexes'), {source: 'truesight'});
-  return {indexes, sources, titleIndex, catalogFor, localItems: [...localItems].map(row => metadata(row, requested))};
+  const localOut = [];
+  for (const row of localItems) localOut.push(metadata(row, compiled));
+  return {indexes, sources, titleIndex, catalogFor, localItems: localOut};
 }
 
 function* visibleLocalItems(game) {
@@ -165,13 +182,14 @@ export function createCorpusLoader({key, accessKey, read}) {
   let cached, running;
   const evidenceKey = () => JSON.stringify(key());
   const accessToken = () => JSON.stringify((accessKey ?? key)());
-  const token = () => JSON.stringify([evidenceKey(), [...fields].sort()]);
+  const tokenFrom = evidence => JSON.stringify([evidence, [...fields].sort()]);
   return async ({fields: requested = []} = {}) => {
-    for (const field of requested) fields.add(field);
+    for (let i = 0; i < requested.length; i++) fields.add(requested[i]);
     while (true) {
-      const current = token();
+      const evidence = evidenceKey();
+      const current = tokenFrom(evidence);
       if (cached?.token === current) {
-        const {catalogFor, ...data} = cached.data, evidence = evidenceKey(), access = accessToken();
+        const {catalogFor, ...data} = cached.data, access = accessToken();
         return {
           ...cloneCorpusData(data), catalogFor,
           isCurrent: () => evidenceKey() === evidence,
@@ -180,12 +198,12 @@ export function createCorpusLoader({key, accessKey, read}) {
       }
       if (!running) {
         running = Promise.resolve().then(async () => {
-          const started = token();
+          const started = tokenFrom(evidenceKey());
           try {
             const data = await read({fields: [...fields].sort()});
-            if (token() === started) cached = {token: started, data};
+            if (tokenFrom(evidenceKey()) === started) cached = {token: started, data};
           } catch (error) {
-            if (token() === started) throw error;
+            if (tokenFrom(evidenceKey()) === started) throw error;
           } finally { running = null; }
         });
       }
@@ -195,13 +213,18 @@ export function createCorpusLoader({key, accessKey, read}) {
 }
 
 const loaders = new WeakMap();
+function packEntriesSummary(game) {
+  const out = [];
+  for (const [id, pack] of game.packs.entries()) out.push([id, pack.visible, pack.documentName]);
+  return out;
+}
 function accessContextKey(game) {
   const status = catalog.getStatus();
   return [
     ['ready', 'unreviewed'].includes(status.status) ? 'readable' : status.status,
     status.revisions?.access,
     game.world?.id, game.user?.id, game.user?.role, game.user?.isGM,
-    [...game.packs.entries()].map(([id, pack]) => [id, pack.visible, pack.documentName])
+    packEntriesSummary(game)
   ];
 }
 function packSnapshotKey(game, fields) {
@@ -212,7 +235,7 @@ function packSnapshotKey(game, fields) {
     game.world?.id, game.user?.id, game.user?.role, game.user?.isGM,
     game.i18n?.lang,
     Boolean(game.modules.get(TRANSLATION_MODULE)?.active),
-    [...game.packs.entries()].map(([id, pack]) => [id, pack.visible, pack.documentName]),
+    packEntriesSummary(game),
     [...fields].sort()
   ]);
 }
@@ -228,15 +251,19 @@ function contextKey(game) {
   const status = catalog.getStatus();
   // Check access on every request/completion, even if no hook was received.
   // Review changes alter catalogFor's live projection, not pack metadata.
+  const localSummary = [];
+  for (const item of visibleLocalItems(game)) {
+    localSummary.push([
+      item.uuid, item.name, item.flags?.babele?.originalName ?? item.originalName ?? null,
+      item.system?.identifier ?? null, item.system?.type?.value ?? null
+    ]);
+  }
   return [
     ...accessContextKey(game),
     status.revisions?.review, status.revisions?.names, status.revisions?.sources, status.revisions?.packs,
     game.i18n?.lang,
     Boolean(game.modules.get(TRANSLATION_MODULE)?.active),
-    [...visibleLocalItems(game)].map(item => [
-      item.uuid, item.name, item.flags?.babele?.originalName ?? item.originalName ?? null,
-      item.system?.identifier ?? null, item.system?.type?.value ?? null
-    ])
+    localSummary
   ];
 }
 async function fetchTitleIndex(client) {
@@ -287,12 +314,14 @@ export function loadCorpus(options = {}) {
           || [...client.packs.entries()].some(([id, pack]) => pack.visible && pack.documentName === 'Item' && !packData.indexes.has(id))) {
           throw Object.assign(new Error('Permissions changed while reading indexes'), {source: 'truesight'});
         }
+        const localOut = [];
+        for (const row of visibleLocalItems(client)) localOut.push(metadata(row, packData.compiled));
         return {
           indexes: packData.indexes,
           sources: packData.sources,
           titleIndex,
           catalogFor,
-          localItems: [...visibleLocalItems(client)].map(row => metadata(row, packData.requested))
+          localItems: localOut
         };
       }
     });

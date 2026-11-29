@@ -7,12 +7,16 @@
 /** @typedef {import('../../../types/api-v1.d.ts').PackIndexLike} PackIndexLike */
 import {catalog, readMembership} from '../catalog/api.mjs';
 
+const HAN = /\p{Script=Han}/u;
+
 // Membership is owned by Truesight; consumers never supply an applied snapshot.
 /** @returns {Promise<CatalogMembershipLookup>} */
 export async function loadGrouping() {
   await catalog.whenReady();
   return items => {
-    const result = readMembership(items.map(item => item.uuid));
+    const uuids = new Array(items.length);
+    for (let i = 0; i < items.length; i++) uuids[i] = items[i].uuid;
+    const result = readMembership(uuids);
     if (result.apiVersion !== 1 || !['ready', 'unreviewed'].includes(result.status)) throw new Error('Incompatible or unavailable Truesight catalog');
     return result.entries;
   };
@@ -32,9 +36,19 @@ export function nameEvidence(row, source, extraEvidence = () => []) {
   const identifier = typeof row?.system?.identifier === 'string' && row.system.identifier.trim()
     ? row.system.identifier.trim() : undefined;
   const actorType = typeof row?.actorType === 'string' && row.actorType ? row.actorType : undefined;
-  return {displayName: /** @type {string} */ (row.name), source, type: row.type, rules: row.system?.source?.rules,
-    ...(category ? {category} : {}), ...(identifier ? {identifier} : {}), ...(actorType ? {actorType} : {}),
-    originalName: row.flags?.babele?.originalName ?? row.originalName, lookupNames: extraEvidence(row)};
+  /** @type {NameEvidenceEntry} */
+  const entry = {
+    displayName: /** @type {string} */ (row.name),
+    source,
+    type: row.type,
+    rules: row.system?.source?.rules,
+    originalName: row.flags?.babele?.originalName ?? row.originalName,
+    lookupNames: extraEvidence(row)
+  };
+  if (category) entry.category = category;
+  if (identifier) entry.identifier = identifier;
+  if (actorType) entry.actorType = actorType;
+  return entry;
 }
 
 /**
@@ -47,14 +61,14 @@ export function nameEvidence(row, source, extraEvidence = () => []) {
 export function itemGroups(indexes, catalogFor, localItems = [], extraEvidence = () => []) {
   /** @type {CorpusItemRow[]} */
   const items = [];
-  /** @type {Map<string, CorpusItemRow>} */
-  const rows = new Map();
+  /** @type {CorpusItemRow[]} */
+  const rowList = [];
   for (const [packId, index] of indexes) {
+    const prefix = 'Compendium.' + packId + '.Item.';
     for (const row of index.values()) {
       if (!row._id || !row.name) continue;
-      const uuid = 'Compendium.' + packId + '.Item.' + row._id;
-      items.push({uuid, documentType: 'Item', subType: row.type, name: row.name, package: packId, system: row.system});
-      rows.set(uuid, row);
+      items.push({uuid: prefix + row._id, documentType: 'Item', subType: row.type, name: row.name, package: packId, system: row.system});
+      rowList.push(row);
     }
   }
   const entries = catalogFor(items);
@@ -70,20 +84,24 @@ export function itemGroups(indexes, catalogFor, localItems = [], extraEvidence =
     if (!bucket) { bucket = []; groups.set(key, bucket); }
     bucket.push(member);
   }
-  for (const item of items) {
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     const uuid = /** @type {string} */ (item.uuid);
     const entry = entries.get(uuid);
     if (!entry || !(entry.key === null || typeof entry.key === 'string')) {
       throw new Error('Invalid Truesight catalog entry: ' + uuid);
     }
     const key = entry.key;
-    if (key || /\p{Script=Han}/u.test(/** @type {string} */ (item.name))) {
-      const row = /** @type {CorpusItemRow} */ (rows.get(uuid));
-      add(key ?? uuid, {...nameEvidence(row, uuid, extraEvidence), rules: entry.rules ?? row.system?.source?.rules});
+    if (key || HAN.test(/** @type {string} */ (item.name))) {
+      const row = rowList[i];
+      const ev = nameEvidence(row, uuid, extraEvidence);
+      ev.rules = entry.rules ?? row.system?.source?.rules;
+      add(key ?? uuid, ev);
     }
   }
-  for (const item of localItems) {
-    if (item.uuid && typeof item.name === 'string' && /\p{Script=Han}/u.test(item.name)) {
+  for (let i = 0; i < localItems.length; i++) {
+    const item = localItems[i];
+    if (item.uuid && typeof item.name === 'string' && HAN.test(item.name)) {
       add(item.uuid, nameEvidence(item, item.uuid, extraEvidence));
     }
   }

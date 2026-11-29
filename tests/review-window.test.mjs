@@ -131,3 +131,102 @@ test('context navigation finds groups beyond the first page and tracks independe
  assert.equal(descendants(root).find(n=>n.className==='ts-row'&&n.attributes['aria-pressed']==='true').attributes['data-row-key'],uuid);
  assert.ok(findButton(root,'Exclusion.Restore'));
 });
+
+test('review model handles splits, multi-group merges, reordered unchanged groups, and multi-word queries', () => {
+ const mk = (id, extra = {}) => [id, {uuid: id, names: ['Name ' + id, 'Alt ' + id], key: null, evidence: {identifier: 'ident-' + id, source: {raw: [{value: 'PHB ' + id}]}} , ...extra}];
+ const entries = new Map(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(id => mk(id)));
+ entries.get('a').key = 'g1';
+ entries.get('b').key = 'g1';
+ entries.get('c').key = 'g2';
+ entries.get('d').key = 'g2';
+ entries.get('e').key = 'g3';
+ entries.get('f').key = 'g3';
+ const view = {
+  entries,
+  groups: new Map([
+   ['g1', {key: 'g1', members: ['a', 'b'], rules: '2014', reason: 'identifier'}],
+   ['g2', {key: 'g2', members: ['c', 'd'], rules: '2014', reason: 'identifier'}],
+   ['g3', {key: 'g3', members: ['e', 'f'], rules: '2014', reason: 'identifier'}],
+   ['g4', {key: 'g4', members: ['g', 'h'], rules: '2014', reason: 'identifier'}]
+  ])
+ };
+ const preview = {
+  groups: [
+   {key: 'merged', members: [{uuid: 'c'}, {uuid: 'a'}, {uuid: 'd'}, {uuid: 'b'}], rules: '2014', reason: 'identifier'},
+   {key: 'reordered', members: [{uuid: 'f'}, {uuid: 'e'}], rules: '2014', reason: 'identifier'}
+  ],
+  independent: [{uuid: 'g', reason: 'excluded'}, {uuid: 'h', reason: 'no-match'}]
+ };
+ const rows = reviewRows(view, preview);
+ assert.equal(rows[0].change, 'adjusted');
+ assert.deepEqual(rows[0].previous.map(p => p.key), ['g1', 'g2']);
+ assert.equal(rows[1].change, 'unchanged');
+ assert.equal(rows[2].change, 'removed');
+ assert.equal(rows[2].key, 'g4');
+ assert.equal(rows[3].change, 'independent');
+
+ // Single-field and cross-field multi-word search matching.
+ assert.equal(filterReviewRows(rows, view, 'all', 'ident-d').length, 1);
+ assert.equal(filterReviewRows(rows, view, 'all', 'Alt f').length, 1);
+ assert.equal(filterReviewRows(rows, view, 'all', 'Name f reordered').length, 1);
+ assert.equal(filterReviewRows(rows, view, 'all', 'Alt f ident-f').length, 1);
+ assert.equal(filterReviewRows(rows, view, 'all', 'PHB e').length, 1);
+ assert.equal(filterReviewRows(rows, view, 'all', 'Name e missing-word').length, 0);
+ assert.equal(filterReviewRows(rows, view, 'removed', 'Name g').length, 1);
+ assert.equal(filterReviewRows(rows, view, 'independent', 'ident-g').length, 1);
+});
+
+test('ReviewWindow render cache updates across filter switches, search, pagination, selection, and hooks', async t => {
+ const {spell} = await import('./catalog-fixture.mjs');
+ const rows = Array.from({length: 60}, (_, i) => ['a', 'b'].map(suffix => spell(`${i}${suffix}`, {name: `GroupSpell ${i}`, system: {identifier: `gs-${i}`}}))).flat();
+ rows.push(spell('ind1', {name: 'UniqueSolo', system: {identifier: ''}}));
+ const baseEnv = groupingFixture().environment;
+ const service = new CatalogService({index: () => ({status: 'ready', results: rows}), environment: () => baseEnv, load: () => null, save: async () => {}});
+ await service.apply(service.preview().id);
+ const keys = ['game', 'document', 'foundry', 'Hooks'], before = Object.fromEntries(keys.map(k => [k, globalThis[k]]));
+ t.after(() => Object.assign(globalThis, before));
+ globalThis.game = {i18n: {localize: k => k}};
+ globalThis.document = {createElement: t => new Element(t)};
+ globalThis.foundry = {applications: {api: {ApplicationV2: class {}}}};
+ let hook;
+ globalThis.Hooks = {on: (_e, fn) => { hook = fn; return 1; }, off: () => {}};
+ connectCatalog(service);
+ const root = await new (reviewWindowClass())()._renderHTML();
+ const searchInput = descendants(root).find(n => n.tag === 'input' && n.type === 'search');
+ const pageLabel = () => descendants(root).find(n => n.className === 'ts-pagination').children[1].textContent;
+ assert.equal(pageLabel(), '1 / 2');
+
+ // Page switch updates rendered slice.
+ await findButton(root, 'UI.Next').onclick();
+ assert.equal(pageLabel(), '2 / 2');
+
+ // Filter to independent updates counts and visible rows.
+ await findButton(root, 'UI.Filter.independent').onclick();
+ assert.equal(pageLabel(), '1 / 1');
+ assert.ok(descendants(root).some(n => n.className === 'ts-row' && n.title === 'UniqueSolo'));
+
+ // Search query filters rows and clears when emptied.
+ searchInput.value = 'MissingQuery';
+ searchInput.oninput();
+ assert.equal(descendants(root).some(n => n.className === 'ts-row'), false);
+ searchInput.value = '';
+ searchInput.oninput();
+ assert.equal(descendants(root).some(n => n.className === 'ts-row' && n.title === 'UniqueSolo'), true);
+
+ // Back to all + search by group item updates properly, then external notification refreshes view.
+ await findButton(root, 'UI.Filter.all').onclick();
+ searchInput.value = 'GroupSpell 55';
+ searchInput.oninput();
+ const hits = descendants(root).filter(n => n.className === 'ts-row');
+ assert.equal(hits.length, 1);
+ assert.equal(hits[0].title, 'GroupSpell 55');
+ await hits[0].onclick();
+ assert.equal(hits[0].attributes['aria-pressed'], 'true');
+
+ searchInput.value = '';
+ searchInput.oninput();
+ await findButton(root, 'UI.Recalculate').onclick();
+ assert.equal(findButton(root, 'UI.Apply').hidden, false);
+ hook({changes: ['review'], reason: 'review-reset'});
+ assert.equal(findButton(root, 'UI.Apply').hidden, true);
+});

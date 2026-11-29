@@ -17,25 +17,97 @@ export const BASE_ITEM_PACKS = Object.freeze([
 ]);
 
 const han = /\p{Script=Han}/u;
+const asciiLetter = /[A-Za-z]/;
+const sixteenId = /^[A-Za-z0-9]{16}$/;
 /** @param {unknown} value @returns {value is string} */
-const english = value => typeof value === 'string' && /[A-Za-z]/.test(value) && !han.test(value);
+const english = value => typeof value === 'string' && asciiLetter.test(value) && !han.test(value);
 
 /**
  * @param {string} key
- * @param {PackIndexLike | null | undefined} index
+ * @param {CorpusItemRow | null | undefined} row
  * @param {Set<string>} knownNames
  * @returns {string | null}
  */
-function originalName(key, index, knownNames) {
-  const row = index?.get?.(key);
+function originalName(key, row, knownNames) {
   if (row) {
     const original = row.flags?.babele?.originalName ?? row.originalName ?? row.name;
     return english(original) ? original : null;
   }
   // Babele permits IDs as keys. An unresolved ID is not an English name.
   // Actual 16-letter names such as Prestidigitation can be known to the provider.
-  if (/^[A-Za-z0-9]{16}$/.test(key) && !knownNames.has(key)) return null;
+  if (sixteenId.test(key) && !knownNames.has(key)) return null;
   return english(key) ? key : null;
+}
+
+/**
+ * @param {NamePair[]} pairs
+ * @param {string} packId
+ * @param {Record<string, unknown> | undefined} titles
+ * @param {PackIndexLike | null | undefined} index
+ * @param {Set<string>} knownNames
+ */
+function appendNamePairs(pairs, packId, titles, index, knownNames) {
+  if (!titles || typeof titles !== 'object' || Array.isArray(titles)) {
+    throw Object.assign(new TypeError('Expected a Babele titles object'), {source: packId});
+  }
+  /** @type {Map<string | undefined, CorpusItemRow | CorpusItemRow[]>} */
+  const byOriginal = new Map();
+  if (index) {
+    for (const row of index.values()) {
+      const original = row.flags?.babele?.originalName ?? row.originalName ?? row.name;
+      const existing = byOriginal.get(original);
+      if (existing === undefined) {
+        byOriginal.set(original, row);
+      } else if (Array.isArray(existing)) {
+        existing.push(row);
+      } else {
+        byOriginal.set(original, [existing, row]);
+      }
+    }
+  }
+  /**
+   * @param {string} source
+   * @param {string} translatedName
+   * @param {string | null} englishName
+   * @param {CorpusItemRow | null} row
+   */
+  const pushRow = (source, translatedName, englishName, row) => {
+    const category = row?.type === 'feat' && typeof row.system?.type?.value === 'string' && row.system.type.value.trim()
+      ? row.system.type.value.trim() : undefined;
+    const identifier = typeof row?.system?.identifier === 'string' && row.system.identifier.trim()
+      ? row.system.identifier.trim() : undefined;
+    /** @type {NamePair} */
+    const pair = {
+      translatedName, englishName, source,
+      type: row?.type, rules: row?.system?.source?.rules
+    };
+    if (category) pair.category = category;
+    if (identifier) pair.identifier = identifier;
+    pairs.push(pair);
+  };
+  const lookupIndex = /** @type {{ get(key: string): CorpusItemRow | undefined } | null} */ (
+    index && typeof index.get === 'function' ? index : null
+  );
+  for (const key in titles) {
+    if (!Object.hasOwn(titles, key)) continue;
+    const translatedName = titles[key];
+    if (typeof translatedName !== 'string' || !han.test(translatedName)) continue;
+    const direct = lookupIndex ? lookupIndex.get(key) : undefined;
+    const englishName = originalName(key, direct, knownNames);
+    const source = packId + '#' + key;
+    if (direct) {
+      pushRow(source, translatedName, englishName, direct);
+    } else {
+      const rows = byOriginal.get(key);
+      if (rows === undefined) {
+        pushRow(source, translatedName, englishName, null);
+      } else if (Array.isArray(rows)) {
+        for (let i = 0; i < rows.length; i++) pushRow(source, translatedName, englishName, rows[i]);
+      } else {
+        pushRow(source, translatedName, englishName, rows);
+      }
+    }
+  }
 }
 
 /**
@@ -46,34 +118,9 @@ function originalName(key, index, knownNames) {
  * @returns {NamePair[]}
  */
 export function readNamePairs(packId, titles, index, knownNames) {
-  if (!titles || typeof titles !== 'object' || Array.isArray(titles)) {
-    throw Object.assign(new TypeError('Expected a Babele titles object'), {source: packId});
-  }
-  /** @type {Map<string | undefined, CorpusItemRow[]>} */
-  const byOriginal = new Map();
-  for (const row of index?.values() ?? []) {
-    const original = row.flags?.babele?.originalName ?? row.originalName ?? row.name;
-    let list = byOriginal.get(original);
-    if (!list) { list = []; byOriginal.set(original, list); }
-    list.push(row);
-  }
   /** @type {NamePair[]} */
   const pairs = [];
-  for (const [key, translatedName] of Object.entries(titles)) {
-    if (typeof translatedName !== 'string' || !han.test(translatedName)) continue;
-    const englishName = originalName(key, index, knownNames);
-    const direct = index?.get?.(key);
-    const rows = direct ? [direct] : byOriginal.get(key) ?? [null];
-    for (const row of rows) {
-      const category = row?.type === 'feat' && typeof row.system?.type?.value === 'string' && row.system.type.value.trim()
-        ? row.system.type.value.trim() : undefined;
-      const identifier = typeof row?.system?.identifier === 'string' && row.system.identifier.trim()
-        ? row.system.identifier.trim() : undefined;
-      pairs.push({translatedName, englishName, source: packId + '#' + key,
-        type: row?.type, rules: row?.system?.source?.rules,
-        ...(category ? {category} : {}), ...(identifier ? {identifier} : {})});
-    }
-  }
+  appendNamePairs(pairs, packId, titles, index, knownNames);
   return pairs;
 }
 
@@ -100,7 +147,7 @@ export function collectNamePairs(packs, titleIndex, knownNames, extraPackIds = [
   for (const packId of sources) {
     const pack = packs.get(packId);
     const index = pack?.visible ? pack.index : null;
-    for (const pair of readNamePairs(packId, titleIndex[packId]?.titles, index, knownNames)) pairs.push(pair);
+    appendNamePairs(pairs, packId, titleIndex[packId]?.titles, index, knownNames);
   }
   return pairs;
 }

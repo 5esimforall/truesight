@@ -116,6 +116,34 @@ export function reviewWindowClass() {
     if(mode==='preview'&&['adjusted','removed'].includes(row.change)){detail.append(node('h3',t('UI.Before')));for(const old of row.previous){const section=node('section');section.append(node('p',t('UI.Members',{count:old.members.length})));for(const id of old.members)section.append(member(id));detail.append(section);}detail.append(node('h3',t('UI.After')));}
     if(row.change==='removed')detail.append(node('p',t('UI.Dissolved')));else for(const id of row.members)detail.append(member(id));
    };
+   let renderCache = null;
+   let visibleCache = null;
+   const getModel = (isPreview) => {
+    const previewRef = isPreview ? preview : null;
+    if (renderCache && renderCache.view === view && renderCache.preview === previewRef) return renderCache;
+    const rows = reviewRows(view, previewRef);
+    const names = catalog.readNameReview({previewId: previewRef?.id});
+    const nameRows = names.sets.map(set => ({...set, nameReview: true}));
+    const reasonsSet = new Set();
+    const counts = {names: names.count, all: 0, changes: 0, added: 0, adjusted: 0, removed: 0, risk: 0, independent: 0};
+    for (let i = 0; i < rows.length; i++) {
+     const r = rows[i];
+     if (r.independent) {
+      counts.independent++;
+      if (r.reason !== undefined) reasonsSet.add(r.reason);
+     } else {
+      counts.all++;
+      if (r.risk) counts.risk++;
+      if (r.change === 'added') { counts.added++; counts.changes++; }
+      else if (r.change === 'adjusted') { counts.adjusted++; counts.changes++; }
+      else if (r.change === 'removed') { counts.removed++; counts.changes++; }
+     }
+    }
+    const independentReasons = ['', ...reasonsSet];
+    visibleCache = null;
+    renderCache = {view, preview: previewRef, rows, names, nameRows, independentReasons, counts};
+    return renderCache;
+   };
    const render=()=>{
     if(!catalog.getStatus().canManage){void this.close();return;}
     const isPreview=mode==='preview'&&preview;current.setAttribute('aria-pressed',String(!isPreview));pending.setAttribute('aria-pressed',String(Boolean(isPreview)));
@@ -124,7 +152,8 @@ export function reviewWindowClass() {
     message.textContent=preview?.retained?t('UI.Retained',{count:preview.retained}):status.canPublish?'':t(`Error.${status.publishReason}`);
     const focusedRow=document.activeElement?.getAttribute?.('data-row-key');
     list.replaceChildren();if(!view){detail.replaceChildren();summary.textContent='';prev.disabled=next.disabled=true;refreshActions();return;}
-    const rows=reviewRows(view,isPreview?preview:null);
+    const model=getModel(isPreview);
+    const rows=model.rows;
     let contextMissing=false;
     if(locateUuid) {
       const target=rows.find(row=>row.members.includes(locateUuid));
@@ -136,14 +165,26 @@ export function reviewWindowClass() {
       } else {contextMissing=true;error.textContent=t('Exclusion.ContextUnavailable');}
       locateUuid=null;
     }
-    const names=catalog.readNameReview({previewId:isPreview?preview.id:undefined});
-    const nameRows=names.sets.map(set=>({...set,nameReview:true}));
-    const matchedNames=nameRows.filter(row=>!search.value.trim()||[row.name,...row.matches,...row.members.flatMap(id=>view.entries.get(id)?.names??[])].join(' ').toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase()));
+    const names=model.names;
+    const nameRows=model.nameRows;
+    const query=search.value, needle=query.trim().toLocaleLowerCase();
+    const matchedNames=filter==='names'
+      ?(needle?nameRows.filter(row=>[row.name,...row.matches,...row.members.flatMap(id=>view.entries.get(id)?.names??[])].join(' ').toLocaleLowerCase().includes(needle)):nameRows)
+      :nameRows;
     reason.hidden=filter!=='independent';const reasonValue=reason.value;reason.replaceChildren();
-    for(const key of ['',...new Set(rows.filter(r=>r.independent).map(r=>r.reason))]){const option=node('option',key?t('Grouping.Review.'+key):t('UI.AllReasons'));option.value=key;reason.append(option);}reason.value=reasonValue;
-    const decisionRows=filter==='decisions'?catalog.readNameDecisions().map(d=>({...d,nameDecision:true,name:view.entries.get(d.members[0])?.names?.[0]??d.key})).filter(d=>[d.name,d.reason].join(' ').toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())):[];
-    const visible=filter==='decisions'?decisionRows:filter==='names'?matchedNames:filterReviewRows(rows,view,filter,search.value).filter(row=>filter!=='independent'||!reason.value||row.reason===reason.value);
-    for(const [key,b]of filterButtons){b.hidden=!isPreview&&['changes','added','adjusted','removed'].includes(key);b.setAttribute('aria-pressed',String(filter===key));b.textContent=`${t('UI.Filter.'+key)} · ${key==='names'?names.count:filterReviewRows(rows,view,key).length}`;}
+    for(const key of model.independentReasons){const option=node('option',key?t('Grouping.Review.'+key):t('UI.AllReasons'));option.value=key;reason.append(option);}reason.value=reasonValue;
+    const decisionRows=filter==='decisions'?catalog.readNameDecisions().map(d=>({...d,nameDecision:true,name:view.entries.get(d.members[0])?.names?.[0]??d.key})).filter(d=>!needle||[d.name,d.reason].join(' ').toLocaleLowerCase().includes(needle)):[];
+    let visible;
+    if (filter==='decisions') visible=decisionRows;
+    else if (filter==='names') visible=matchedNames;
+    else if (visibleCache && visibleCache.model===model && visibleCache.filter===filter && visibleCache.query===query && visibleCache.reasonValue===reasonValue) {
+      visible=visibleCache.visible;
+    } else {
+      visible=filterReviewRows(rows,view,filter,query);
+      if (filter==='independent' && reasonValue) visible=visible.filter(row=>row.reason===reasonValue);
+      visibleCache={model,filter,query,reasonValue,visible};
+    }
+    for(const [key,b]of filterButtons){b.hidden=!isPreview&&['changes','added','adjusted','removed'].includes(key);b.setAttribute('aria-pressed',String(filter===key));b.textContent=`${t('UI.Filter.'+key)} · ${model.counts[key]}`;}
     page=Math.max(0,Math.min(page,Math.ceil(visible.length/50)-1));const slice=visible.slice(page*50,page*50+50);
     if(!slice.some(r=>r.key===selected)){selected=contextMissing?null:slice[0]?.key;pairOffset=0;}
     for(const row of slice){const b=button('UI.Select',()=>{selected=row.key;pairOffset=0;render();});b.className='ts-row';b.setAttribute('data-row-key',row.key);b.setAttribute('aria-pressed',String(selected===row.key));b.title=row.name;b.replaceChildren(node('strong',row.name),node('span',[row.rules,row.nameReview?t('Names.SetSummary',{entries:row.entryCount,groups:row.groupCount}):t('UI.Members',{count:row.members.length}),isPreview&&!row.nameReview?t('UI.Change.'+row.change):row.risk?'⚠':''].filter(Boolean).join(' · ')));if(row.nameReview){const clues=[...row.differences.map(field=>t('Names.Field.'+field)),...row.warnings.map(code=>t('Grouping.Review.'+code))].join(' · ');if(clues){const note=node('span',t('Names.Clues',{clues}));note.title=note.textContent;b.append(note);}}list.append(b);if(focusedRow===row.key)b.focus();}
