@@ -170,3 +170,9 @@ CPR/GPS/MISC 适配监听相关证据变更重建计划；普通条目或名称�
 - 启动读取与世界审核校验去除多余整包深拷贝；执行排除、恢复或相同语义快照应用时通过 `sameActive` 撤销标记避免在设置中重复保存第二份完整快照。
 - 优化来源出版物解析与元组缓存、条目指纹计算、`calculateDescribedGrouping`、`service.read()`、`ReviewWindow` 视图模型与渲染缓存、运行时包级权限核验以及 `planAliases` 名称管线。
 - API v1、聚类规则版本（v3）与既有 `truesight.review` 持久化格式保持兼容，现有世界审核直接保留。
+
+## v0.1.16：紧凑持久化编码与哈希指纹
+
+- `truesight.review` 新增 `schemaVersion: 2` 紧凑持久化编码（UUID 前缀字典、整数原因码、元组记录并按序重建成员列表），同时兼容读取既有 `schemaVersion: 1` 与原始 JSON 指纹快照，现有世界审核数据平滑保留。
+- 采用同步 128 位确定性哈希摘要替代原始条目指纹字符串（规则版本保持 v3），显著缩小持久化体积并加速序列化与校验对比。
+- 优化运行时热点路径：按需懒解析 `nameEvidence`、跳过非法术条目的 `describe` 额外开销、单遍完成 `validateAndCloneSnapshot` 校验、为单成员分组使用轻量桶结构、定形克隆规范化上下文、改为两级包/书目缓存查找并扁平化 `planAliases` 候选结构。
