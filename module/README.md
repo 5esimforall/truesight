@@ -187,3 +187,8 @@ CPR/GPS/MISC 适配监听相关证据变更重建计划；普通条目或名称�
 
 - 移除 `truesight.review` 对 `schemaVersion: 1` 旧版审核持久化结构及原始 JSON 条目指纹（`fingerprintsMatch`）的兼容路径，统一仅接受 `schemaVersion: 2` 紧凑编码与 `h1:` 128 位哈希指纹；旧版或损坏缓存会在 GM 客户端首次载入时自动清空并等待重新计算与应用。
 - 移除仅服务于旧兼容层的辅助校验与克隆路径，并将审核编码收拢至 `CatalogService`；API v1 与聚类规则版本（v3）保持不变。
+
+## v0.1.19：合集交付层级标签
+
+- `catalog` 从原生及虚拟合集元数据读取 `flags.truesight.delivery`（`cold` / `fallback`），将有效交付层级标签透传至成员 `entry.tags`（非 `cold` / `fallback` 值忽略），同时保留既有 `automation` 标签。
+- 条目指纹（`fingerprint`）、API v1 契约与 `truesight.review` `schemaVersion: 2` 持久化结构保持不变，无需清空既有世界审核。
