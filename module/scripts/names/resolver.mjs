@@ -635,7 +635,7 @@ export function resolveItemAlias(plan, item) {
   const known = [...(candidates ?? [])].filter(/** @returns {name is string} */ name => typeof name === 'string');
   if (!known.length) return null;
 
-  const original = [item.flags?.babele?.originalName, item.originalName].find(english);
+  const original = [item.flags?.babele?.originalName, item.flags?.neptunium?.englishName, item.originalName].find(english);
   if (original) {
     const matches = known.filter(name => fold(name) === fold(original)
       || Object.entries(info.existingAliases).some(([alias, target]) => target === name && fold(alias) === fold(original)));

@@ -4,7 +4,7 @@ import {classifyChange, affects, isLocalDocumentChange, isTokenDocument, isEmbed
 
 const classify = (event, delta, doc = {}, opts = {}) => classifyChange(event, doc, delta, {userId: 'me', ...opts});
 test('unrelated actor, item, user and preference updates leave evidence alone', () => {
-  for (const delta of [{'system.attributes.hp.value': 1}, {system: {resources: {legact: {value: 0}}}}, {system: {uses: {spent: 2}}}, {'flags.ui.window': 1}]) {
+  for (const delta of [{'system.attributes.hp.value': 1}, {system: {resources: {legact: {value: 0}}}}, {system: {uses: {spent: 2}}}, {'flags.ui.window': 1}, {'flags.neptunium.conversionHash': 'abc123'}]) {
     assert.deepEqual(classify('updateActor', delta), []);
     assert.deepEqual(classify('updateItem', delta), []);
   }
@@ -14,7 +14,8 @@ test('unrelated actor, item, user and preference updates leave evidence alone', 
 });
 test('nested, flat, parent replacement and deletion evidence updates are classified', () => {
   for (const delta of [{'system.identifier': 'new'}, {system: {school: 'evo'}}, {'system.-=source': null}, {system:null}, {'-=system':null}]) assert.ok(classify('updateItem',delta).includes('identity'));
-  for (const delta of [{name:'New'}, {'flags.babele.-=originalName':null}, {flags:{'chris-premades':{info:{identifier:'new'}}}}]) assert.ok(classify('updateItem',delta).includes('names'));
+  for (const delta of [{name:'New'}, {'flags.babele.-=originalName':null}, {'flags.neptunium.englishName':'Fireball'}, {'flags.neptunium.-=englishName':null}, {'flags.-=neptunium':null}, {flags:{'chris-premades':{info:{identifier:'new'}}}}]) assert.ok(classify('updateItem',delta).includes('names'));
+  assert.ok(classify('updateItem', {'flags.neptunium.englishName': 'Wizard'}, {type: 'class', name: '法师'}).includes('identity'));
   assert.deepEqual(classify('updateItem', {img: 'new.webp'}), ['display']);
   assert.ok(classify('updateItem', {ownership:{default:0}}).includes('access'));
   assert.deepEqual(classify('updateUser', {role:1}, {id:'me'}), ['access']);

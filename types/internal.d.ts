@@ -19,6 +19,7 @@ export interface CatalogSearchItem extends SourceItemInput {
   _stats?: { compendiumSource?: string | null; [key: string]: unknown } | null;
   flags?: {
     babele?: { originalName?: string; [key: string]: unknown };
+    neptunium?: { englishName?: string | null; [key: string]: unknown };
     'chris-premades'?: { info?: { identifier?: string; [key: string]: unknown }; [key: string]: unknown };
     'gambits-premades'?: { gpsUuid?: string; [key: string]: unknown };
     [key: string]: unknown;

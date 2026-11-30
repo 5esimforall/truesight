@@ -36,13 +36,16 @@ export function nameEvidence(row, source, extraEvidence = () => []) {
   const identifier = typeof row?.system?.identifier === 'string' && row.system.identifier.trim()
     ? row.system.identifier.trim() : undefined;
   const actorType = typeof row?.actorType === 'string' && row.actorType ? row.actorType : undefined;
+  const neptuniumOrig = typeof row?.flags?.neptunium?.englishName === 'string' && row.flags.neptunium.englishName.trim()
+    ? row.flags.neptunium.englishName.trim()
+    : undefined;
   /** @type {NameEvidenceEntry} */
   const entry = {
     displayName: /** @type {string} */ (row.name),
     source,
     type: row.type,
     rules: row.system?.source?.rules,
-    originalName: row.flags?.babele?.originalName ?? row.originalName,
+    originalName: row.flags?.babele?.originalName ?? neptuniumOrig ?? row.originalName,
     lookupNames: extraEvidence(row)
   };
   if (category) entry.category = category;

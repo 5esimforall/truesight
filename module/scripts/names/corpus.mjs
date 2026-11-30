@@ -162,7 +162,7 @@ async function readPackIndexes(packs, fields = []) {
     const [, pack] = entries[i];
     if (pack.visible && pack.documentName === 'Item') visible.push(entries[i]);
   }
-  const requested = [...new Set([...GROUP_FIELDS, 'flags.babele.originalName', ...fields])];
+  const requested = [...new Set([...GROUP_FIELDS, 'flags.babele.originalName', 'flags.neptunium.englishName', ...fields])];
   const compiled = compileFieldPaths(requested);
   // Bound concurrency and read each visible pack only once in this snapshot.
   for (let i = 0; i < visible.length; i += 8) {
@@ -357,7 +357,7 @@ function contextKey(game) {
   const localSummary = [];
   for (const item of visibleLocalItems(game)) {
     localSummary.push([
-      item.uuid, item.name, item.flags?.babele?.originalName ?? item.originalName ?? null,
+      item.uuid, item.name, item.flags?.babele?.originalName ?? item.flags?.neptunium?.englishName ?? item.originalName ?? null,
       item.system?.identifier ?? null, item.system?.type?.value ?? null
     ]);
   }

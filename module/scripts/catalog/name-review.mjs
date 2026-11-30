@@ -14,6 +14,7 @@
  */
 const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
 const MULTISPACE = /\s\s+|[\t\r\n\f\v]/;
+const ENGLISH_ORIGINAL = /^[A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*$/;
 const BILINGUAL_PREFIX = /^([\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+)\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u;
 
 /** @param {unknown} value @returns {string} */
@@ -75,28 +76,33 @@ export function nameEvidence(item, indexed, original, identifier) {
   const evidence = [];
   const displayKey = normalizeName(item.name);
   if (displayKey && typeof item.name === 'string') evidence.push({key: displayKey, value: item.name, source: 'display'});
-  const o1 = indexed.originalName, o2 = indexed.flags?.babele?.originalName, o3 = item.originalName, o4 = item.flags?.babele?.originalName;
-  const o1Key = o1 !== undefined ? normalizeName(o1) : '';
-  if (o1Key) evidence.push({key: o1Key, value: o1, source: 'original'});
-  let seen2 = '', seen3 = '';
-  if (o2 !== undefined && o2 !== o1) {
-    const k = normalizeName(o2);
-    if (k && k !== o1Key) { seen2 = k; evidence.push({key: k, value: o2, source: 'original'}); }
-  }
-  if (o3 !== undefined && o3 !== o1 && o3 !== o2) {
-    const k = normalizeName(o3);
-    if (k && k !== o1Key && k !== seen2) { seen3 = k; evidence.push({key: k, value: o3, source: 'original'}); }
-  }
-  if (o4 !== undefined && o4 !== o1 && o4 !== o2 && o4 !== o3) {
-    const k = normalizeName(o4);
-    if (k && k !== o1Key && k !== seen2 && k !== seen3) evidence.push({key: k, value: o4, source: 'original'});
+  const neptuniumEnglish = (/** @type {unknown} */ v) => (typeof v === 'string' && ENGLISH_ORIGINAL.test(v.trim()) ? v : undefined);
+  const originals = [
+    indexed.originalName,
+    indexed.flags?.babele?.originalName,
+    neptuniumEnglish(indexed.flags?.neptunium?.englishName),
+    item.originalName,
+    item.flags?.babele?.originalName,
+    neptuniumEnglish(item.flags?.neptunium?.englishName),
+  ];
+  let firstOrigKey = '';
+  /** @type {Set<string>} */
+  const seenOrigKeys = new Set();
+  for (let i = 0; i < originals.length; i++) {
+    const val = originals[i];
+    if (typeof val !== 'string') continue;
+    const k = normalizeName(val);
+    if (!k || seenOrigKeys.has(k)) continue;
+    seenOrigKeys.add(k);
+    if (i === 0) firstOrigKey = k;
+    evidence.push({key: k, value: val, source: 'original'});
   }
   // Only a complete, corroborated bilingual pair can supply a translated name.
   if (typeof item.name === 'string' && (item.name.indexOf(' ') !== -1 || /\s/.test(item.name))) {
     const bilingual = item.name.match(BILINGUAL_PREFIX);
     if (bilingual) {
       const engNorm = normalizeName(bilingual[2]);
-      const origNorm = original === o1 ? o1Key : original ? normalizeName(original) : '';
+      const origNorm = original && original === indexed.originalName ? firstOrigKey : original ? normalizeName(original) : '';
       if (engNorm === origNorm || engNorm.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') === identifier) {
         const trimmedCn = bilingual[1].trim();
         const k1 = normalizeName(trimmedCn);

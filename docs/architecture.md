@@ -43,7 +43,7 @@ flowchart TD
 - `collectNamePairs(...)`：归一译表名称对，保留来源及可确认的类型、规则代际。ID 键使用本次快照恢复原名；缺少上下文的证据保持未限定，不凭显示名猜代际。
 - `itemGroups(...)`：仅消费聚类层返回的有效审核成员关系，记录普通名称证据；适配层可传入额外证据提取函数。目录不可用或形状不符时失败，不创建替代分组。
 - `planAliases({pairs, lookupNames, existingAliases, groups, scope})`：纯计算，返回 `{aliases: Map, report, disambiguation}`；不修改参数、名称表或文档。
-- `resolveItemAlias(plan, item)`：在全局名称冲突时，按已审核同源组／`_stats.compendiumSource`、条目自身的 `originalName`、`system.identifier` 与完整双语名顺序消歧；任一步骤命中明确英文原名但不受当前提供方支持时直接止步，不降级猜测。
+- `resolveItemAlias(plan, item)`：在全局名称冲突时，按已审核同源组／`_stats.compendiumSource`、条目自身的英文原名字段（`flags.babele.originalName`／`flags.neptunium.englishName`／`originalName`）、`system.identifier` 与完整双语名顺序消歧；任一步骤命中明确英文原名但不受当前提供方支持时直接止步，不降级猜测。
 
 作用域由适配层指定。`scope: null` 要求所有同名键全局一致；指定 `{rules, type, types, category, excludeCategories, actorType}` 时，先排除已知不属于该作用域的证据、特性类别与所属角色类型（如 NPC 内嵌特性不混入玩家角色查找）。未限定证据仍参与歧义检查。共享字段 `lookupNames` 表示额外的已确认查找名，不替代系统的 `system.identifier` 或提供方自己的标识。
 

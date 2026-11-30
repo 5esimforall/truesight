@@ -197,16 +197,29 @@ test('resolveItemAlias disambiguates conflicts via reviewed groups, originalName
     name: '宿敌', _stats: {compendiumSource: 'Compendium.bad.Item.1'}
   }), null);
 
-  // 2. Explicit Babele originalName (supports matched, fails closed on unsupported without falling through)
+  // 2. Explicit Babele / Neptunium originalName (supports matched, fails closed on unsupported without falling through)
   assert.equal(core.resolveItemAlias(plan, {
     name: '狂暴', flags: {babele: {originalName: 'Rage'}}
+  }), 'Rage');
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '狂暴', flags: {neptunium: {englishName: 'Rage'}}
   }), 'Rage');
   assert.equal(core.resolveItemAlias(plan, {
     name: '狂暴', flags: {babele: {originalName: 'Berserk'}}, system: {identifier: 'rage'}
   }), null);
   assert.equal(core.resolveItemAlias(plan, {
+    name: '狂暴', flags: {neptunium: {englishName: 'Berserk'}}, system: {identifier: 'rage'}
+  }), null);
+  assert.equal(core.resolveItemAlias(plan, {
     name: '宿敌', flags: {babele: {originalName: 'Favored Foe'}}, system: {identifier: 'favored-enemy'}
   }), null);
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '宿敌', flags: {neptunium: {englishName: 'Favored Foe'}}, system: {identifier: 'favored-enemy'}
+  }), null);
+  // zh-only Neptunium item with englishName: null falls through cleanly to system.identifier
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '狂暴', flags: {neptunium: {englishName: null}}, system: {identifier: 'rage'}
+  }), 'Rage');
 
   // 3. System identifier (including mismatched slug from pair identifier)
   assert.equal(core.resolveItemAlias(plan, {
@@ -266,4 +279,57 @@ test('planAliases handles fullwidth bilingual names, isolated vs shared-display 
     ['shared-a', 'shared-b']
   ]);
   assert.equal(plan.report.status, 'cluster-conflict');
+});
+
+test('readCorpus and itemGroups extract flags.neptunium.englishName from pure-Chinese compendium and local items', async () => {
+  const customPackIndex = [
+    {
+      _id: 'sp1',
+      name: '迷踪步',
+      type: 'spell',
+      flags: {neptunium: {englishName: 'Misty Step'}},
+      system: {identifier: 'misty-step', level: 2, school: 'con', source: {rules: '2024'}},
+    },
+    {
+      _id: 'zhOnly1',
+      name: '自创秘术',
+      type: 'spell',
+      flags: {neptunium: {englishName: null}},
+      system: {identifier: '', level: 1, school: 'evo', source: {rules: ''}},
+    },
+  ];
+  const packs = new FoundryCollection([
+    ['world.imported-spells', {
+      visible: true,
+      documentName: 'Item',
+      async getIndex() {
+        return new Map(customPackIndex.map(r => [r._id, r]));
+      },
+    }],
+  ]);
+  const localItems = [
+    {
+      uuid: 'Actor.pc1.Item.fireball1',
+      name: '火球术',
+      type: 'spell',
+      actorType: 'character',
+      flags: {neptunium: {englishName: 'Fireball'}},
+      system: {identifier: 'fireball', level: 3, school: 'evo', source: {rules: '2014'}},
+    },
+  ];
+  const corpus = await core.readCorpus({
+    packs,
+    loadTitleIndex: async () => null,
+    loadGrouping: async () => items => new Map(items.map(it => [it.uuid, {key: null, rules: it.system?.source?.rules ?? null}])),
+    localItems,
+  });
+  const groups = core.itemGroups(corpus.indexes, corpus.catalogFor, corpus.localItems);
+  const plan = core.planAliases({
+    pairs: [],
+    lookupNames: new Set(['Misty Step', 'Fireball']),
+    groups,
+  });
+  assert.equal(plan.aliases.get('迷踪步'), 'Misty Step');
+  assert.equal(plan.aliases.get('火球术'), 'Fireball');
+  assert.equal(plan.aliases.has('自创秘术'), false);
 });

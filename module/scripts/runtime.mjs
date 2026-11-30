@@ -313,7 +313,7 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
   game.settings.register(MODULE_ID, key, {scope: 'world', config: false, type: Object, default: null,
     onChange: (/** @type {PersistedReviewSetting | null} */ value) => service?.receive(value, value?.operation ?? 'review')});
   for (const type of documentTypes) {
-    const fields = type === 'Item' ? ITEM_FIELDS : ['system.source', '_stats.compendiumSource'];
+    const fields = type === 'Item' ? ITEM_FIELDS : ['system.source', '_stats.compendiumSource', 'flags.neptunium.englishName'];
     const entryConfig = docConfig(type);
     if (!entryConfig?.compendiumIndexFields) continue;
     for (const field of fields) if (!entryConfig.compendiumIndexFields.includes(field)) entryConfig.compendiumIndexFields.push(field);

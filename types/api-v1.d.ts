@@ -637,7 +637,11 @@ export interface CorpusItemRow {
   actorType?: string;
   actor?: { type?: string | null; items?: unknown } | null;
   parent?: { items?: unknown } | null;
-  flags?: { babele?: { originalName?: string }; [key: string]: unknown };
+  flags?: {
+    babele?: { originalName?: string };
+    neptunium?: { englishName?: string | null; [key: string]: unknown };
+    [key: string]: unknown;
+  };
   system?: {
     identifier?: string;
     source?: { rules?: unknown; [key: string]: unknown };
@@ -654,7 +658,11 @@ export interface CorpusItemMetadata {
   type?: string;
   originalName?: string;
   actorType?: string;
-  flags?: { babele?: { originalName?: string }; [key: string]: unknown };
+  flags?: {
+    babele?: { originalName?: string };
+    neptunium?: { englishName?: string | null; [key: string]: unknown };
+    [key: string]: unknown;
+  };
   system?: {
     identifier?: string;
     source?: { rules?: unknown; [key: string]: unknown };
@@ -809,7 +817,11 @@ export interface AliasLookupItem {
   uuid?: unknown;
   originalName?: unknown;
   _stats?: { compendiumSource?: unknown } | null;
-  flags?: { babele?: { originalName?: unknown }; [key: string]: unknown } | null;
+  flags?: {
+    babele?: { originalName?: unknown };
+    neptunium?: { englishName?: unknown; [key: string]: unknown };
+    [key: string]: unknown;
+  } | null;
   system?: { identifier?: unknown; [key: string]: unknown } | null;
 }
 

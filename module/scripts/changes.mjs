@@ -204,7 +204,7 @@ export function classifyChange(event, document, delta, {userId, embeddedIndexing
       const fields = paths(delta).filter(path => path && path !== '_id');
       /** @param {...string} keys */
       const has = (...keys) => fields.some(path => keys.some(key => overlaps(path, key)));
-      if (!has('name', 'originalName', 'flags.babele', 'flags.chris-premades.info', 'flags.gambits-premades.gpsUuid',
+      if (!has('name', 'originalName', 'flags.babele', 'flags.neptunium.englishName', 'flags.chris-premades.info', 'flags.gambits-premades.gpsUuid',
         'type', 'system.identifier', 'system.source', 'system.type')) return [];
       if (isClassItem || has('type')) return ['names'];
       if (!has('name') && typeof document.name === 'string' && !HAN.test(document.name)) return [];
@@ -249,8 +249,8 @@ export function classifyChange(event, document, delta, {userId, embeddedIndexing
   if (event === 'updateActor' && has('type') && actorHasHanItems(document) !== false) result.add('names');
   if (event === 'updateActor' && has('items') && !isNonCharacterActor(document) && actorHasHanItems(document) !== false) result.add('names');
   if (event === 'updateItem' && isOwnerItem(document)
-    && has('name', 'originalName', 'flags.babele')) result.add('identity');
-  if (has('name', 'originalName', 'flags.babele', 'flags.chris-premades.info', 'flags.gambits-premades.gpsUuid', 'folderId')) {
+    && has('name', 'originalName', 'flags.babele', 'flags.neptunium.englishName')) result.add('identity');
+  if (has('name', 'originalName', 'flags.babele', 'flags.neptunium.englishName', 'flags.chris-premades.info', 'flags.gambits-premades.gpsUuid', 'folderId')) {
     result.add(event === 'updateItem' && !(embeddedItem && nonCharacterParent && !isClassItem) ? 'names' : 'display');
   }
   if (has('system.description', 'system.uses.max', 'system.uses.recovery')) result.add('display');

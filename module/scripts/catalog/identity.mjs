@@ -25,7 +25,7 @@ import {decisionCurrent} from './name-review.mjs';
 
 // Metadata only: never load documents, descriptions, activities or effects.
 /** @type {readonly string[]} */
-export const GROUP_INDEX_FIELDS = Object.freeze(["originalName", "flags.babele.originalName", "flags.chris-premades.info.identifier", "flags.gambits-premades.gpsUuid", ...IDENTITY_FIELDS]);
+export const GROUP_INDEX_FIELDS = Object.freeze(["originalName", "flags.babele.originalName", "flags.neptunium.englishName", "flags.chris-premades.info.identifier", "flags.gambits-premades.gpsUuid", ...IDENTITY_FIELDS]);
 export const GROUP_RULE_VERSION = 3;
 
 const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
@@ -179,8 +179,10 @@ function originalName(item, entry) {
   let original = null;
   if (english(entry.originalName)) original = entry.originalName;
   else if (english(entry.flags?.babele?.originalName)) original = entry.flags?.babele?.originalName;
+  else if (english(entry.flags?.neptunium?.englishName)) original = entry.flags?.neptunium?.englishName;
   else if (english(item.originalName)) original = item.originalName;
   else if (english(item.flags?.babele?.originalName)) original = item.flags?.babele?.originalName;
+  else if (english(item.flags?.neptunium?.englishName)) original = item.flags?.neptunium?.englishName;
   if (original !== null) return text(original);
   // For untranslated or natively bilingual packs without originalName, require
   // the COMPLETE English segment to reproduce the COMPLETE stored identifier.

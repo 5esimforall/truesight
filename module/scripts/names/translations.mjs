@@ -23,6 +23,15 @@ const sixteenId = /^[A-Za-z0-9]{16}$/;
 const english = value => typeof value === 'string' && asciiLetter.test(value) && !han.test(value);
 
 /**
+ * @param {CorpusItemRow} row
+ * @returns {string | undefined}
+ */
+function rowOriginalCandidate(row) {
+  const candidate = row.flags?.babele?.originalName ?? row.flags?.neptunium?.englishName ?? row.originalName;
+  return english(candidate) ? candidate : row.name;
+}
+
+/**
  * @param {string} key
  * @param {CorpusItemRow | null | undefined} row
  * @param {Set<string>} knownNames
@@ -30,7 +39,7 @@ const english = value => typeof value === 'string' && asciiLetter.test(value) &&
  */
 function originalName(key, row, knownNames) {
   if (row) {
-    const original = row.flags?.babele?.originalName ?? row.originalName ?? row.name;
+    const original = rowOriginalCandidate(row);
     return english(original) ? original : null;
   }
   // Babele permits IDs as keys. An unresolved ID is not an English name.
@@ -54,7 +63,7 @@ function appendNamePairs(pairs, packId, titles, index, knownNames) {
   const byOriginal = new Map();
   if (index) {
     for (const row of index.values()) {
-      const original = row.flags?.babele?.originalName ?? row.originalName ?? row.name;
+      const original = rowOriginalCandidate(row);
       const existing = byOriginal.get(original);
       if (existing === undefined) {
         byOriginal.set(original, row);

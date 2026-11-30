@@ -52,11 +52,18 @@ test('uses an ID only to look up the original; unknown IDs block ambiguous pure 
   const dict = titles({[id]: {name: zh}, [misty]: {name: zh}, Prestidigitation: {name: '魔法伎俩'},
     'Invalid Record': {name: null}, 'English Only': {name: 'Other English'}, '__x': {}});
   const packIndex = new Map([[id, {name: zh, flags: {babele: {originalName: misty}}}]]);
+  const neptuniumPackIndex = new Map([[id, {name: zh, flags: {neptunium: {englishName: misty}}}]]);
+  const zhOnlyPackIndex = new Map([[id, {name: zh, flags: {neptunium: {englishName: null}}}]]);
   const read = index => readNamePairs('srd', dict, index, names);
   const ok = {};
   applyPlan(read(packIndex), names, ok);
   assert.equal(ok[zh], misty);
   assert.equal(ok['魔法伎俩'], 'Prestidigitation');
+  const okNeptunium = {};
+  applyPlan(read(neptuniumPackIndex), names, okNeptunium);
+  assert.equal(okNeptunium[zh], misty);
+  const blockedZhOnly = {};
+  assert.equal(applyPlan(read(zhOnlyPackIndex), names, blockedZhOnly).conflicts[0].reason, 'unknown-original');
   const blocked = {};
   const r = applyPlan(read(null), names, blocked);
   assert.equal(r.conflicts[0].reason, 'unknown-original');
