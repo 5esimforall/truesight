@@ -182,3 +182,8 @@ CPR/GPS/MISC 适配监听相关证据变更重建计划；普通条目或名称�
 
 - 新增 `catalog.registerPackProvider(id, packs)` 与 `catalog.unregisterPackProvider(id)` 只读虚拟合集扩展入口，供 Cold Fish 等离线只读合集提供方按需接入索引归一化、规则归组与名称语料；注销句柄只撤回本次注册，不改动原生 `game.packs`。
 - 虚拟合集沿用既有权限校验与增量刷新管线，API v1、聚类规则版本（v3）与现有世界审核持久化格式保持兼容。
+
+## v0.1.18：移除旧审核格式兼容
+
+- 移除 `truesight.review` 对 `schemaVersion: 1` 旧版审核持久化结构及原始 JSON 条目指纹（`fingerprintsMatch`）的兼容路径，统一仅接受 `schemaVersion: 2` 紧凑编码与 `h1:` 128 位哈希指纹；旧版或损坏缓存会在 GM 客户端首次载入时自动清空并等待重新计算与应用。
+- 移除仅服务于旧兼容层的辅助校验与克隆路径，并将审核编码收拢至 `CatalogService`；API v1 与聚类规则版本（v3）保持不变。
