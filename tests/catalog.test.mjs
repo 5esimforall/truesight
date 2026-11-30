@@ -1105,3 +1105,80 @@ test('virtual pack providers integrate behind game.packs for permissions, source
   assert.equal(disposeSecond(), false);
   assert.equal(f.service.read().entries.has(coldUuid), false);
 });
+
+test('catalog propagates pack delivery tier tags without altering grouping fingerprints', async t => {
+  const f = runtimeFixture();
+  f.qi.hasIndex = true;
+  const oldGame = globalThis.game;
+  t.after(() => {
+    globalThis.game = oldGame;
+    f.service.destroy();
+  });
+  globalThis.game = f.game;
+  connectCatalog(f.service);
+
+  const makeEntry = (id, packId, extraFlags = {}) => ({
+    _id: id,
+    uuid: `Compendium.${packId}.Item.${id}`,
+    package: packId,
+    packageName: packId,
+    documentType: 'Item',
+    subType: 'spell',
+    name: `Spell ${id}`,
+    originalName: 'Example Spell',
+    type: 'spell',
+    flags: extraFlags,
+    system: {identifier: 'example-spell', level: 4, school: 'con', source: {rules: '2014', book: 'PHB'}},
+  });
+
+  const makeVirtualPack = (id, entry, delivery) => [id, {
+    collection: id,
+    visible: true,
+    documentName: 'Item',
+    title: id,
+    metadata: {
+      packageName: id.split('.')[0],
+      packageType: 'module',
+      label: id,
+      flags: delivery !== undefined ? {truesight: {delivery}} : {},
+    },
+    index: new Map([[entry._id, entry]]),
+  }];
+
+  const coldItem = makeEntry('c1', 'cold.spells', {'chris-premades': {info: {identifier: 'example-spell'}}});
+  const fallbackItem = makeEntry('f1', 'fallback.spells');
+  const invalidItem = makeEntry('x1', 'invalid.spells');
+  f.rows.push({item: coldItem}, {item: fallbackItem}, {item: invalidItem});
+
+  f.service.registerPackProvider('delivery-test', new Map([
+    makeVirtualPack('cold.spells', coldItem, 'cold'),
+    makeVirtualPack('fallback.spells', fallbackItem, 'fallback'),
+    makeVirtualPack('invalid.spells', invalidItem, 'bogus'),
+  ]));
+
+  const baselineHotUuid = 'Compendium.fixture.spells.Item.old1';
+  const coldUuid = 'Compendium.cold.spells.Item.c1';
+  const fallbackUuid = 'Compendium.fallback.spells.Item.f1';
+  const invalidUuid = 'Compendium.invalid.spells.Item.x1';
+
+  const cat = f.service.read();
+  assert.deepEqual(cat.entries.get(coldUuid).tags, ['automation', 'cold']);
+  assert.deepEqual(cat.entries.get(fallbackUuid).tags, ['fallback']);
+  assert.deepEqual(cat.entries.get(invalidUuid).tags, []);
+
+  // Preview + Apply groups all delivery tiers together and calculates identical fingerprints
+  const preview = f.service.preview({includeRisk: true});
+  await f.service.apply(preview.id);
+  const applied = f.service.read();
+  const hotKey = applied.entries.get(baselineHotUuid)?.key;
+  assert.ok(hotKey);
+  assert.equal(applied.entries.get(coldUuid)?.key, hotKey);
+  assert.equal(applied.entries.get(fallbackUuid)?.key, hotKey);
+  assert.equal(applied.entries.get(invalidUuid)?.key, hotKey);
+
+  const described = f.service.metadataCache.described;
+  const hotFp = described.get(baselineHotUuid)?.fingerprint;
+  assert.ok(hotFp);
+  assert.equal(described.get(coldUuid)?.fingerprint, hotFp);
+  assert.equal(described.get(fallbackUuid)?.fingerprint, hotFp);
+});

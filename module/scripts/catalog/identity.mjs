@@ -248,6 +248,11 @@ function describe(result, environment) {
     nameFingerprint = '[' + jsonAtom(base) + ',' + jsonAtom(suffixBook) + ']';
   }
   const automated=Boolean(indexed.flags?.["chris-premades"]?.info?.identifier || indexed.flags?.["gambits-premades"]?.gpsUuid);
+  const packObj = packMeta ? packMeta.pack : (packId ? environment.packs?.get(packId) : undefined);
+  const delivery = packObj?.metadata?.flags?.truesight?.delivery;
+  /** @type {string[]} */
+  const tags = automated ? ["automation"] : [];
+  if (delivery === "cold" || delivery === "fallback") tags.push(delivery);
   const names = item.name ? (name ? [item.name, name] : [item.name]) : (name ? [name] : []);
   return {result,uuid,spell,id,rules:source.rules,level:system.level,school:system.school,warning,fingerprint,nameFingerprint,
     subType:item.subType,img:typeof item.img==='string'?item.img:null,contextJson:'null',
@@ -255,7 +260,7 @@ function describe(result, environment) {
     nameEvidence:null,_indexed:indexed,_originalName:name,_suppliedName:Boolean(supplied),
     documentType:item.documentType,sourceConflict:Boolean(suppliedEdition)||["edition-conflict","source-conflict"].includes(source.status),
     origin:text(indexed._stats?.compendiumSource ?? item._stats?.compendiumSource),
-    base,suffixBook,names,tags:automated?["automation"]:[],srd:isSrdItem(item,packId,environment,packMeta),key:null,risk:null,kind:null,
+    base,suffixBook,names,tags,srd:isSrdItem(item,packId,environment,packMeta),key:null,risk:null,kind:null,
     context:null,reason:null,groupReason:'identifier'};
 }
 /** @param {DescribedEntry | null | undefined} entry */

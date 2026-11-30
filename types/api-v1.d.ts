@@ -112,6 +112,8 @@ export interface SourcePackageLike {
   };
 }
 
+export type PackDeliveryTier = 'cold' | 'fallback';
+
 export interface SourcePackLike {
   metadata?: {
     packageType?: string;
@@ -119,6 +121,7 @@ export interface SourcePackLike {
     label?: string;
     flags?: {
       dnd5e?: { sourceBook?: string };
+      truesight?: { delivery?: PackDeliveryTier };
     };
   };
   title?: string;
