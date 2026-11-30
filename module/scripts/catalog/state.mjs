@@ -16,7 +16,7 @@ const REVIEW_REASON_LIST = [
   'context-size', 'origin', 'retained-members', 'provider-loading', 'provider-unavailable', 'provider-identity'
 ];
 const REVIEW_REASON_INDEX = new Map(REVIEW_REASON_LIST.map((reason, index) => [reason, index]));
-const reviewReasons = new Set(REVIEW_REASON_LIST);
+const HASHED_FINGERPRINT_RE = /^h1:[A-Za-z0-9_-]{22}$/;
 
 /**
  * @template T
@@ -149,29 +149,6 @@ export function cloneSnapshot(snapshot) {
   };
   if (snapshot.createdAt !== undefined) copy.createdAt = snapshot.createdAt;
   if (snapshot.includeRisk !== undefined) copy.includeRisk = snapshot.includeRisk;
-  return copy;
-}
-
-/**
- * @param {ReviewState} state
- * @returns {ReviewState}
- */
-export function cloneReviewState(state) {
-  /** @type {ReviewState} */
-  const copy = {
-    schemaVersion: state.schemaVersion,
-    revision: state.revision,
-    active: state.active ? cloneSnapshot(state.active) : null,
-    previous: state.previous ? {
-      active: state.previous.active ? cloneSnapshot(state.previous.active) : null,
-      ...(state.previous.sameActive !== undefined ? {sameActive: state.previous.sameActive} : {}),
-      excluded: [...state.previous.excluded]
-    } : null,
-    excluded: [...state.excluded]
-  };
-  if (state.publisherId !== undefined) copy.publisherId = state.publisherId;
-  if (state.publishedAt !== undefined) copy.publishedAt = state.publishedAt;
-  if (state.operation !== undefined) copy.operation = state.operation;
   return copy;
 }
 
@@ -337,7 +314,7 @@ export function reviewStatesEqual(a, b) {
 
 /** @param {readonly string[]} values */
 function isSortedStrings(values) {
-  for (let i = 1; i < values.length; i++) if (values[i - 1] > values[i]) return false;
+  for (let i = 1; i < values.length; i++) if (values[i - 1] >= values[i]) return false;
   return true;
 }
 
@@ -442,126 +419,56 @@ function isValidGroupSemantics(key, g, members, sameDecisions) {
 }
 
 /**
- * Single-pass structural validation and detached clone for schemaVersion 1 snapshots.
- * @param {any} value
- * @returns {ReviewSnapshot | null}
- */
-export function validateAndCloneSnapshot(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)
-    || value.version !== 1 || value.ruleVersion !== GROUP_RULE_VERSION
-    || !value.records || typeof value.records !== 'object' || Array.isArray(value.records)
-    || !value.groups || typeof value.groups !== 'object' || Array.isArray(value.groups)) return null;
-
-  /** @type {Record<string, ReviewRecord>} */
-  const records = {};
-  let recordCount = 0;
-  let recordsWithKeyCount = 0;
-  const srcRecords = value.records;
-  for (const uuid in srcRecords) {
-    if (!Object.hasOwn(srcRecords, uuid)) continue;
-    if (++recordCount > 100000 || uuid.length > 500) return null;
-    const r = srcRecords[uuid];
-    if (!r || typeof r !== 'object' || typeof r.fingerprint !== 'string' || r.fingerprint.length > 2000
-      || (r.nameFingerprint !== null && typeof r.nameFingerprint !== 'string')
-      || (r.warning !== null && !reviewReasons.has(r.warning))
-      || (r.reason !== null && !reviewReasons.has(r.reason))
-      || (r.key !== null && typeof r.key !== 'string')) return null;
-    if (r.key) recordsWithKeyCount++;
-    setOwnKey(records, uuid, {
-      fingerprint: r.fingerprint,
-      nameFingerprint: r.nameFingerprint,
-      key: r.key,
-      warning: r.warning,
-      reason: r.reason
-    });
-  }
-
-  const parsedDecisions = validateAndCloneDecisions(value.decisions, records);
-  if (!parsedDecisions) return null;
-  const {decisions, sameDecisions} = parsedDecisions;
-
-  /** @type {Record<string, ReviewGroup>} */
-  const groups = {};
-  let groupCount = 0;
-  let groupMemberCount = 0;
-  const srcGroups = value.groups;
-  for (const key in srcGroups) {
-    if (!Object.hasOwn(srcGroups, key)) continue;
-    if (++groupCount > 50000 || key.length > 500) return null;
-    const g = srcGroups[key];
-    if (!g || typeof g !== 'object' || typeof g.kind !== 'string' || !g.kind || g.kind.length > 100 || g.kind.trim() !== g.kind
-      || (g.risk !== null && g.risk !== 'implementation')
-      || !Array.isArray(g.members) || g.members.length < 2) return null;
-    const srcMembers = g.members;
-    /** @type {string[]} */
-    let members;
-    if (srcMembers.length === 2) {
-      const m0 = srcMembers[0], m1 = srcMembers[1];
-      if (typeof m0 !== 'string' || typeof m1 !== 'string' || m0 === m1
-        || !Object.hasOwn(records, m0) || records[m0].key !== key
-        || !Object.hasOwn(records, m1) || records[m1].key !== key) return null;
-      members = [m0, m1];
-    } else {
-      const seenMembers = new Set();
-      members = new Array(srcMembers.length);
-      for (let i = 0; i < srcMembers.length; i++) {
-        const id = srcMembers[i];
-        if (typeof id !== 'string' || seenMembers.has(id)
-          || !Object.hasOwn(records, id) || records[id].key !== key) return null;
-        seenMembers.add(id);
-        members[i] = id;
-      }
-    }
-    if (key) groupMemberCount += members.length;
-    if (!isValidGroupSemantics(key, g, members, sameDecisions)) return null;
-    /** @type {ReviewGroup} */
-    const groupCopy = {kind: g.kind, rules: g.rules, risk: g.risk, reason: g.reason, members};
-    if (g.context !== undefined) groupCopy.context = clonePlain(g.context);
-    if (g.level !== undefined) groupCopy.level = g.level;
-    if (g.school !== undefined) groupCopy.school = g.school;
-    setOwnKey(groups, key, groupCopy);
-  }
-
-  if (groupMemberCount !== recordsWithKeyCount) return null;
-  /** @type {ReviewSnapshot} */
-  const snapshot = {version: 1, ruleVersion: GROUP_RULE_VERSION, records, groups, decisions};
-  if (value.createdAt !== undefined) snapshot.createdAt = value.createdAt;
-  if (value.includeRisk !== undefined) snapshot.includeRisk = value.includeRisk;
-  return snapshot;
-}
-
-/**
- * @param {any} value
- * @returns {boolean}
- */
-export function isValidSnapshot(value) {
-  return Boolean(validateAndCloneSnapshot(value));
-}
-
-/**
- * @param {any} value
- * @returns {ReviewSnapshot | null}
- */
-export function validSnapshot(value) {
-  return validateAndCloneSnapshot(value);
-}
-
-/**
  * Lossless compact encoding of a validated ReviewSnapshot for persisted storage.
  * @param {ReviewSnapshot} snapshot
  * @returns {CompactSnapshotV2}
  */
 export function encodeSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)
+    || !snapshot.records || typeof snapshot.records !== 'object' || Array.isArray(snapshot.records)
+    || !snapshot.groups || typeof snapshot.groups !== 'object' || Array.isArray(snapshot.groups)
+    || !Array.isArray(snapshot.decisions)) {
+    throw new Error('Invalid review cache');
+  }
+  const srcRecords = snapshot.records;
   /** @type {Map<string, number>} */
   const groupKeyIdx = new Map();
+  /** @type {number[]} */
+  const groupExpectedCounts = [];
+  /** @type {number[]} */
+  const groupActualCounts = [];
   /** @type {unknown[][]} */
   const g = [];
   const srcGroups = snapshot.groups;
   for (const key in srcGroups) {
     if (!Object.hasOwn(srcGroups, key)) continue;
     const grp = srcGroups[key];
+    if (!grp || typeof grp !== 'object' || Array.isArray(grp) || !Array.isArray(grp.members) || grp.members.length < 2) {
+      throw new Error('Invalid review cache');
+    }
+    const members = grp.members;
+    if (members.length === 2) {
+      const m0 = members[0], m1 = members[1];
+      if (typeof m0 !== 'string' || typeof m1 !== 'string' || m0 === m1
+        || !Object.hasOwn(srcRecords, m0) || srcRecords[m0]?.key !== key
+        || !Object.hasOwn(srcRecords, m1) || srcRecords[m1]?.key !== key) {
+        throw new Error('Invalid review cache');
+      }
+    } else {
+      const seenMembers = new Set();
+      for (let i = 0; i < members.length; i++) {
+        const id = members[i];
+        if (typeof id !== 'string' || seenMembers.has(id)
+          || !Object.hasOwn(srcRecords, id) || srcRecords[id]?.key !== key) {
+          throw new Error('Invalid review cache');
+        }
+        seenMembers.add(id);
+      }
+    }
     groupKeyIdx.set(key, g.length);
-    const sortedMembers = isSortedStrings(grp.members);
+    groupExpectedCounts.push(members.length);
+    groupActualCounts.push(0);
+    const sortedMembers = isSortedStrings(members);
     if (sortedMembers && grp.context === null && Number.isInteger(grp.level) && typeof grp.school === 'string') {
       g.push([key, grp.kind, grp.rules, grp.risk, grp.reason, grp.level, grp.school]);
     } else if (sortedMembers && grp.level === undefined && grp.school === undefined
@@ -575,7 +482,7 @@ export function encodeSnapshot(snapshot) {
       if (grp.context !== undefined) meta.context = clonePlain(grp.context);
       if (grp.level !== undefined) meta.level = grp.level;
       if (grp.school !== undefined) meta.school = grp.school;
-      if (!sortedMembers) meta.members = [...grp.members];
+      if (!sortedMembers) meta.members = [...members];
       g.push([key, grp.kind, grp.rules, grp.risk, grp.reason, null, null, meta]);
     }
   }
@@ -586,10 +493,13 @@ export function encodeSnapshot(snapshot) {
   const p = [];
   /** @type {unknown[][][]} */
   const r = [];
-  const srcRecords = snapshot.records;
   for (const uuid in srcRecords) {
     if (!Object.hasOwn(srcRecords, uuid)) continue;
     const rec = srcRecords[uuid];
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec) || typeof rec.fingerprint !== 'string'
+      || (rec.nameFingerprint !== null && typeof rec.nameFingerprint !== 'string')) {
+      throw new Error('Invalid review cache');
+    }
     let pref = '', suffix = uuid;
     if (uuid.startsWith('Compendium.')) {
       const dot = uuid.lastIndexOf('.');
@@ -604,6 +514,7 @@ export function encodeSnapshot(snapshot) {
     }
     const gIdx = rec.key === null ? null : (groupKeyIdx.get(rec.key) ?? null);
     if (rec.key !== null && gIdx === null) throw new Error('Invalid review cache');
+    if (gIdx !== null) groupActualCounts[gIdx]++;
     const wIdx = rec.warning === null ? null : (REVIEW_REASON_INDEX.get(rec.warning) ?? null);
     const rIdx = rec.reason === null ? null : (REVIEW_REASON_INDEX.get(rec.reason) ?? null);
     if ((rec.warning !== null && wIdx === null) || (rec.reason !== null && rIdx === null)) {
@@ -620,9 +531,22 @@ export function encodeSnapshot(snapshot) {
       bucket.push([suffix, rec.fingerprint, gIdx, wIdx, rIdx, rec.nameFingerprint]);
     }
   }
+  for (let gi = 0; gi < groupExpectedCounts.length; gi++) {
+    if (groupActualCounts[gi] !== groupExpectedCounts[gi]) throw new Error('Invalid review cache');
+  }
 
   const d = new Array(snapshot.decisions.length);
-  for (let i = 0; i < snapshot.decisions.length; i++) d[i] = cloneDecision(snapshot.decisions[i]);
+  for (let i = 0; i < snapshot.decisions.length; i++) {
+    const dec = snapshot.decisions[i];
+    if (!dec || typeof dec !== 'object' || Array.isArray(dec)
+      || !Array.isArray(dec.members)
+      || !dec.evidence || typeof dec.evidence !== 'object' || Array.isArray(dec.evidence)
+      || (dec.sides !== null && (!Array.isArray(dec.sides) || dec.sides.length !== 2
+        || !Array.isArray(dec.sides[0]) || !Array.isArray(dec.sides[1])))) {
+      throw new Error('Invalid review cache');
+    }
+    d[i] = cloneDecision(dec);
+  }
   /** @type {CompactSnapshotV2} */
   const out = {version: 1, ruleVersion: snapshot.ruleVersion, p, r, g, d};
   if (snapshot.createdAt !== undefined) out.createdAt = snapshot.createdAt;
@@ -675,7 +599,7 @@ export function decodeCompactSnapshot(value) {
       const tuple = bucket[ri];
       if (!Array.isArray(tuple) || tuple.length < 2 || tuple.length > 6) return null;
       const suffix = tuple[0], fp = tuple[1];
-      if (typeof suffix !== 'string' || typeof fp !== 'string' || fp.length > 2000) return null;
+      if (typeof suffix !== 'string' || typeof fp !== 'string' || !HASHED_FINGERPRINT_RE.test(fp)) return null;
       const uuid = pref + suffix;
       if (uuid.length > 500 || ++recordCount > 100000 || Object.hasOwn(records, uuid)) return null;
 
@@ -796,7 +720,7 @@ export function decodeCompactSnapshot(value) {
 }
 
 /** @returns {ReviewState} */
-export const emptyReview = () => ({schemaVersion: 1, revision: 0, active: null, previous: null, excluded: []});
+export const emptyReview = () => ({schemaVersion: 2, revision: 0, active: null, previous: null, excluded: []});
 
 /**
  * Encode canonical ReviewState into compact schemaVersion 2 persisted payload.
@@ -829,16 +753,15 @@ export function encodeReview(state) {
 export function readReview(value) {
   if (value == null) return emptyReview();
   if (typeof value !== 'object' || Array.isArray(value)
-      || (value.schemaVersion !== 1 && value.schemaVersion !== 2)
+      || value.schemaVersion !== 2
       || !Number.isSafeInteger(value.revision) || value.revision < 0
       || !Array.isArray(value.excluded) || value.excluded.some((/** @type {unknown} */ id) => typeof id !== 'string')) {
     throw new Error('Invalid review cache');
   }
-  const decodeSnap = value.schemaVersion === 2 ? decodeCompactSnapshot : validateAndCloneSnapshot;
   /** @type {ReviewSnapshot | null} */
   let active = null;
   if (value.active !== null) {
-    active = decodeSnap(value.active);
+    active = decodeCompactSnapshot(value.active);
     if (!active) throw new Error('Invalid review cache');
   }
   /** @type {ReviewState['previous']} */
@@ -855,7 +778,7 @@ export function readReview(value) {
     if (prev.sameActive === true) {
       if (prev.active !== null || active === null) throw new Error('Invalid undo state');
     } else if (prev.active !== null) {
-      prevActive = decodeSnap(prev.active);
+      prevActive = decodeCompactSnapshot(prev.active);
       if (!prevActive) throw new Error('Invalid undo state');
     }
     previous = {
@@ -866,7 +789,7 @@ export function readReview(value) {
   }
   /** @type {ReviewState} */
   const out = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     revision: value.revision,
     active,
     previous,

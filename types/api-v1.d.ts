@@ -390,7 +390,7 @@ export interface ReviewUndoState {
 }
 
 export interface ReviewState {
-  schemaVersion: 1;
+  schemaVersion: 2;
   revision: number;
   active: ReviewSnapshot | null;
   previous: ReviewUndoState | null;

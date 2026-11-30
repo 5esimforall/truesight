@@ -4,7 +4,7 @@ import {createRuntime} from '../module/scripts/runtime.mjs';
 import {createPublisher} from '../module/scripts/catalog/publisher.mjs';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
 import {connectCatalog, catalog} from '../module/scripts/catalog/api.mjs';
-import {readReview} from '../module/scripts/catalog/state.mjs';
+import {readReview, encodeReview} from '../module/scripts/catalog/state.mjs';
 import {groupingFixture, spell} from './catalog-fixture.mjs';
 
 function hooks() {
@@ -64,7 +64,7 @@ test('external publication invalidates old previews and does not permit stale co
   await assert.rejects(other.runtime.apply(preview.id),{code:'preview-stale'});
   const first=structuredClone(w.values.get('truesight.review'));await gm.runtime.apply(gm.runtime.previewExclusion({uuid:gm.f.rows[0].item.uuid,excluded:true}).id);
   other.runtime.receive(first);assert.equal(other.runtime.state.revision,2);
-  other.runtime.receive({...other.runtime.state,excluded:[]});assert.equal(other.runtime.getStatus().reason,'review-conflict');
+  other.runtime.receive(encodeReview({...other.runtime.state,excluded:[]}));assert.equal(other.runtime.getStatus().reason,'review-conflict');
 });
 
 test('failed or concurrent saves retain the last confirmed state', async () => {
@@ -92,22 +92,27 @@ test('recalculation preserves absent relationships, exclusions and undo without 
 });
 
 
-test('invalid world review errors on all clients and the designated GM clears active, undo and exclusions', async () => {
-  const w=world();w.values.set('truesight.review',{schemaVersion:99,revision:7,active:{bad:true},previous:{bad:true},excluded:['old']});
-  const player=w.create('p',false),other=w.create('other',true,false);
-  await player.runtime.start();await other.runtime.start();await settle();
-  assert.equal(w.values.get('truesight.review').schemaVersion,99);
-  assert.equal(player.runtime.getStatus().reason,'invalid-review');
-  assert.deepEqual(player.errors,['invalid-review']);assert.deepEqual(other.errors,['invalid-review']);
-  const gm=w.create('gm',true);await gm.runtime.start();await settle();
-  const cache=w.values.get('truesight.review');
-  assert.equal(cache.revision,8);assert.equal(cache.active,null);assert.equal(cache.previous,null);assert.deepEqual(cache.excluded,[]);
-  assert.equal(gm.runtime.read().groups.size,0);assert.equal(player.runtime.getStatus().status,'unreviewed');
-  assert.deepEqual(gm.errors,['invalid-review']);
-  assert.ok([...gm.definitions.keys()].every(key=>key==='truesight.review'));
-  assert.throws(()=>gm.runtime.preview({importLegacy:true}),{code:'invalid-options'});
-  await apply(gm.runtime);assert.equal(player.runtime.read().groups.size,3);
-  for(const client of w.clients)client.runtime.destroy();
+test('invalid or legacy v1 world review errors on all clients and the designated GM clears active, undo and exclusions', async () => {
+  for (const bad of [
+    {schemaVersion:99,revision:7,active:{bad:true},previous:{bad:true},excluded:['old']},
+    {schemaVersion:1,revision:7,active:null,previous:null,excluded:['old']}
+  ]) {
+    const w=world();w.values.set('truesight.review',bad);
+    const player=w.create('p',false),other=w.create('other',true,false);
+    await player.runtime.start();await other.runtime.start();await settle();
+    assert.equal(w.values.get('truesight.review').schemaVersion,bad.schemaVersion);
+    assert.equal(player.runtime.getStatus().reason,'invalid-review');
+    assert.deepEqual(player.errors,['invalid-review']);assert.deepEqual(other.errors,['invalid-review']);
+    const gm=w.create('gm',true);await gm.runtime.start();await settle();
+    const cache=w.values.get('truesight.review');
+    assert.equal(cache.schemaVersion,2);assert.equal(cache.revision,8);assert.equal(cache.active,null);assert.equal(cache.previous,null);assert.deepEqual(cache.excluded,[]);
+    assert.equal(gm.runtime.read().groups.size,0);assert.equal(player.runtime.getStatus().status,'unreviewed');
+    assert.deepEqual(gm.errors,['invalid-review']);
+    assert.ok([...gm.definitions.keys()].every(key=>key==='truesight.review'));
+    assert.throws(()=>gm.runtime.preview({importLegacy:true}),{code:'invalid-options'});
+    await apply(gm.runtime);assert.equal(player.runtime.read().groups.size,3);
+    for(const client of w.clients)client.runtime.destroy();
+  }
 });
 
 test('failed invalid-cache reset stays explicitly failed and never publishes retained members', async () => {

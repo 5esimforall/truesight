@@ -1,7 +1,7 @@
 // @ts-check
 import {describeGroupingIndexWithOwners, updateDescribedGroupingIndex, buildDescribedGroupingCatalog, calculateDescribedGrouping, canonicalUuid, groupingDiff, GROUP_RULE_VERSION} from './identity.mjs';
 import {prepareSourceEnvironment} from './source-resolution.mjs';
-import {emptyReview, readReview, mergeReviewSnapshot, clonePlain, cloneSnapshot, cloneReviewState, snapshotsEqual, reviewStatesEqual} from './state.mjs';
+import {emptyReview, readReview, encodeReview, mergeReviewSnapshot, clonePlain, cloneSnapshot, snapshotsEqual, reviewStatesEqual} from './state.mjs';
 import {buildNameSets, nameSetPairs, decisionEvidence, decisionCurrent, comparePair, compareRelationship, applyNameDecisions, comparisonFields, entryNameEvidence} from './name-review.mjs';
 import {readRuleEvidence} from './rule-evidence.mjs';
 import {ALL_CHANGES, affects} from '../changes.mjs';
@@ -29,6 +29,7 @@ import {ALL_CHANGES, affects} from '../changes.mjs';
  * @typedef {import('../../../types/api-v1.d.ts').NameSetOptions} NameSetOptions
  * @typedef {import('../../../types/api-v1.d.ts').NameSetSummary} NameSetSummary
  * @typedef {import('../../../types/api-v1.d.ts').PackProviderInput} PackProviderInput
+ * @typedef {import('../../../types/api-v1.d.ts').PersistedReviewStateV2} PersistedReviewStateV2
  * @typedef {import('../../../types/api-v1.d.ts').PreviewOptions} PreviewOptions
  * @typedef {import('../../../types/api-v1.d.ts').PublicationInput} PublicationInput
  * @typedef {import('../../../types/api-v1.d.ts').ReviewDecision} ReviewDecision
@@ -58,7 +59,7 @@ import {ALL_CHANGES, affects} from '../changes.mjs';
  *   indexStatus?: () => { status: CatalogStatusState; reason?: string };
  *   environment: () => CatalogInputEnvironment;
  *   load: () => unknown;
- *   save: (state: ReviewState, meta: { revision: number; reason: string; expectedReview?: string }) => Promise<unknown>;
+ *   save: (state: PersistedReviewStateV2, meta: { revision: number; reason: string; expectedReview?: string }) => Promise<unknown>;
  *   notify?: (status: CatalogStatus & { reason: string; changes: ChangeDomain[] }) => void;
  *   canManage?: () => boolean;
  *   publication?: () => { canPublish: boolean; publishReason?: string | null; publisherId?: string | null };
@@ -406,10 +407,12 @@ export class CatalogService {
     if (this.saving) throw new CatalogError('save-in-progress');
     this.saving = true;
     const expectedReview = this.rejectedReview, revision = this.state.revision;
-    const next = {...emptyReview(), revision: revision + 1};
+    const persisted = encodeReview({...emptyReview(), revision: revision + 1});
     try {
-      const saved = await this.save(cloneReviewState(next), {revision, reason: 'review-reset', expectedReview});
-      if (this.rejectedReview === expectedReview && this.state.revision <= next.revision) this.receive(saved ?? next, 'review-reset');
+      const saved = await this.save(persisted, {revision, reason: 'review-reset', expectedReview});
+      if (this.rejectedReview === expectedReview && this.state.revision <= persisted.revision) {
+        this.receive(saved ?? persisted, 'review-reset');
+      }
       return this.getStatus();
     } finally { this.saving = false; }
   }
@@ -1058,16 +1061,35 @@ export class CatalogService {
           ? {active: null, sameActive: true, excluded: this.state.excluded}
           : {active: this.state.active, excluded: this.state.excluded};
       }
-      const next = readReview({schemaVersion: 1, revision: revision + 1, active,
-        excluded: [...new Set(excluded)], previous: resolvedPrevious});
-      const saved = await this.save(cloneReviewState(next), {revision, reason});
+      const encoded = encodeReview({
+        schemaVersion: 2,
+        revision: revision + 1,
+        active,
+        excluded: [...new Set(excluded)],
+        previous: resolvedPrevious
+      });
+      const next = readReview(encoded);
+      const saved = await this.save(encoded, {revision, reason});
       // Runtime onChange may already have installed the committed value.
       // Never restore a stale asynchronous completion over a later revision.
-      const receipt = saved ?? next;
-      if (this.state.revision === next.revision && !this.failure && reviewStatesEqual(/** @type {ReviewState} */ (receipt), this.state)) {
+      if (saved == null) {
+        if (this.state.revision === next.revision && !this.failure && reviewStatesEqual(next, this.state)) {
+          return this.getStatus();
+        }
+        if (this.state.revision <= next.revision) {
+          if (this.state.revision === next.revision && next.revision > 0) {
+            this.rejectReview(encoded, new CatalogError('review-conflict'), 'review-conflict');
+            this.invalidate('review-conflict', ['identity', 'names', 'review']);
+          } else {
+            this.state = next;
+            this.failure = null;
+            this.rejectedReview = undefined;
+            this.invalidate(reason, ['review']);
+          }
+        }
         return this.getStatus();
       }
-      if (this.state.revision <= next.revision) this.receive(receipt, reason);
+      if (this.state.revision <= next.revision) this.receive(saved, reason);
       return this.getStatus();
     } finally { this.saving = false; }
   }

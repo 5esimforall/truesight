@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
-import {validSnapshot, readReview, snapshotsEqual, encodeReview, encodeSnapshot, decodeCompactSnapshot} from '../module/scripts/catalog/state.mjs';
+import {readReview, snapshotsEqual, encodeReview, encodeSnapshot, decodeCompactSnapshot} from '../module/scripts/catalog/state.mjs';
 import {describeGroupingIndex, calculateDescribedGrouping, GROUP_RULE_VERSION} from '../module/scripts/catalog/identity.mjs';
-import {fingerprintHash, fingerprintsMatch} from '../module/scripts/catalog/fingerprint.mjs';
+import {fingerprintHash} from '../module/scripts/catalog/fingerprint.mjs';
 import {buildPublicationCatalog, parseCitations} from '../module/scripts/catalog/publications.mjs';
 import {prepareSourceEnvironment, identifySource} from '../module/scripts/catalog/source-resolution.mjs';
 import {planAliases} from '../module/scripts/names/resolver.mjs';
@@ -105,8 +105,9 @@ test('denied members disappear from reads but world review preserves absent rela
   const text=JSON.stringify({entries:[...result.entries],groups:[...result.groups]});
   assert.ok(!text.includes(hidden.item.uuid));assert.ok(!text.includes('SECRET TITLE'));
   await f.apply();
-  assert.ok(JSON.stringify(f.saved).includes(hidden.item.uuid));
-  assert.ok(f.saved.active.groups[f.saved.active.records[hidden.item.uuid].key].members.includes(hidden.item.uuid));
+  const savedReview = readReview(f.saved);
+  assert.ok(JSON.stringify(savedReview).includes(hidden.item.uuid));
+  assert.ok(savedReview.active.groups[savedReview.active.records[hidden.item.uuid].key].members.includes(hidden.item.uuid));
 });
 
 test('identity exclusion is shared and undoable, not a browser preference', async () => {
@@ -117,10 +118,14 @@ test('identity exclusion is shared and undoable, not a browser preference', asyn
 });
 
 test('corrupt or incompatible persisted review is an explicit failure, not no-review', () => {
-  for(const saved of [{schemaVersion:99},{schemaVersion:1,revision:0,active:{bad:true},excluded:[]}]) {
+  for(const saved of [
+    {schemaVersion:99},
+    {schemaVersion:1,revision:0,active:null,previous:null,excluded:[]},
+    {schemaVersion:2,revision:0,active:{bad:true},excluded:[]}
+  ]) {
     const f=fixture({saved});assert.equal(f.service.getStatus().status,'failed');assert.throws(()=>f.service.read(),{code:'invalid-review'});
   }
-  assert.equal(validSnapshot({version:1,ruleVersion:99}),null);
+  assert.equal(decodeCompactSnapshot({version:1,ruleVersion:99,p:[],r:[],g:[],d:[]}),null);
 });
 
 function runtimeFixture() {
@@ -338,7 +343,7 @@ test('late cleanup receipts cannot overwrite a newer review and players cannot c
   f.service.canManage=()=>true;
   let finish;f.service.save=()=>new Promise(resolve=>{finish=resolve;});
   const clearing=f.service.discardInvalidReview();
-  f.service.receive({schemaVersion:1,revision:5,active:null,previous:null,excluded:[]});
+  f.service.receive({schemaVersion:2,revision:5,active:null,previous:null,excluded:[]});
   finish();await clearing;
   assert.equal(f.service.state.revision,5);assert.equal(f.service.failure,null);f.service.dispose();
 });
@@ -589,7 +594,7 @@ test('sameActive undo compression handles exclusions, no-ops, includeRisk transi
   const f = fixture();
   await f.apply();
   const uuid = f.rows[0].item.uuid;
-  const fullSnap = structuredClone(f.saved.active);
+  const fullSnap = structuredClone(f.service.state.active);
 
   // Exclude stores previous.sameActive: true with previous.active: null and reloads cleanly.
   await f.service.apply(f.service.previewExclusion({uuid, excluded: true}).id);
@@ -634,26 +639,28 @@ test('sameActive undo compression handles exclusions, no-ops, includeRisk transi
   assert.equal(riskSvc.getStatus().includeRisk, false);
 
   // Invalid sameActive combinations must fail readReview explicitly.
+  const compactFullSnap = encodeSnapshot(fullSnap);
   assert.throws(() => readReview({
-    schemaVersion: 1, revision: 2, active: fullSnap,
-    previous: {active: fullSnap, sameActive: true, excluded: []}, excluded: []
+    schemaVersion: 2, revision: 2, active: compactFullSnap,
+    previous: {active: compactFullSnap, sameActive: true, excluded: []}, excluded: []
   }), /Invalid undo state/);
   assert.throws(() => readReview({
-    schemaVersion: 1, revision: 2, active: null,
+    schemaVersion: 2, revision: 2, active: null,
     previous: {active: null, sameActive: true, excluded: []}, excluded: []
   }), /Invalid undo state/);
   assert.throws(() => readReview({
-    schemaVersion: 1, revision: 2, active: fullSnap,
+    schemaVersion: 2, revision: 2, active: compactFullSnap,
     previous: {active: null, sameActive: 'yes', excluded: []}, excluded: []
   }), /Invalid undo state/);
 });
 
-test('validSnapshot rejects orphan record keys, missing or duplicate members, and mismatched decision sets', () => {
+test('encodeSnapshot and decodeCompactSnapshot reject orphan record keys, missing or duplicate members, and mismatched decision sets', () => {
+  const validateCompact = s => { try { return decodeCompactSnapshot(encodeSnapshot(s)); } catch { return null; } };
   const f = fixture();
   const snap = f.service.preview({includeRisk: false}).groups.length
     ? structuredClone(f.service.makeSnapshot({includeRisk: false}))
     : null;
-  assert.ok(snap && validSnapshot(snap));
+  assert.ok(snap && validateCompact(snap));
 
   const groupKeys = Object.keys(snap.groups);
   const firstKey = groupKeys[0];
@@ -662,19 +669,19 @@ test('validSnapshot rejects orphan record keys, missing or duplicate members, an
   // Orphan record key pointing to nonexistent group.
   const orphanKey = structuredClone(snap);
   orphanKey.records[firstMembers[0]].key = 'missing-group-key';
-  assert.equal(validSnapshot(orphanKey), null);
+  assert.equal(validateCompact(orphanKey), null);
 
   // Group referencing missing record UUID.
   const missingRec = structuredClone(snap);
   delete missingRec.records[firstMembers[0]];
-  assert.equal(validSnapshot(missingRec), null);
+  assert.equal(validateCompact(missingRec), null);
 
   // Duplicate member in a 2-member group.
   const dup2 = structuredClone(snap);
   dup2.groups[firstKey].members = [firstMembers[0], firstMembers[0]];
   dup2.records[firstMembers[1]].key = null;
   dup2.records[firstMembers[1]].reason = 'no-match';
-  assert.equal(validSnapshot(dup2), null);
+  assert.equal(validateCompact(dup2), null);
 
   // Duplicate member in a 3-member group.
   const r3 = [spell('d3a'), spell('d3b'), spell('d3c')];
@@ -682,29 +689,29 @@ test('validSnapshot rejects orphan record keys, missing or duplicate members, an
   const d3Key = Object.keys(d3Snap.groups)[0];
   const dup3 = structuredClone(d3Snap);
   dup3.groups[d3Key].members = [dup3.groups[d3Key].members[0], dup3.groups[d3Key].members[1], dup3.groups[d3Key].members[0]];
-  assert.equal(validSnapshot(dup3), null);
+  assert.equal(validateCompact(dup3), null);
 
   // Mismatched reviewed-name group vs same decision, and invalid different decision sides.
   const left = f.rows[0].item.uuid, right = f.rows[1].item.uuid;
   const fSame = fixture();
   fSame.rows[1].item.system.school = 'evo';
   const sameSnap = fSame.service.makeNameDecision({left, right, kind: 'same', reason: 'Confirmed same spell'});
-  assert.ok(validSnapshot(sameSnap));
+  assert.ok(validateCompact(sameSnap));
 
   const mismatchDecision = structuredClone(sameSnap);
   mismatchDecision.decisions[0].members.pop();
-  assert.equal(validSnapshot(mismatchDecision), null);
+  assert.equal(validateCompact(mismatchDecision), null);
 
   const diffSnap = fSame.service.makeNameDecision({left, right, kind: 'different', reason: 'Confirmed different spells'});
-  assert.ok(validSnapshot(diffSnap));
+  assert.ok(validateCompact(diffSnap));
 
   const dupSide = structuredClone(diffSnap);
   dupSide.decisions[0].sides = [[left, right], [left]];
-  assert.equal(validSnapshot(dupSide), null);
+  assert.equal(validateCompact(dupSide), null);
 
   const missingSide = structuredClone(diffSnap);
   missingSide.decisions[0].sides = [[left], [left]];
-  assert.equal(validSnapshot(missingSide), null);
+  assert.equal(validateCompact(missingSide), null);
 });
 
 test('runtime permission cache tracks pack, world item, actor, and embedded permissions without hooks', () => {
@@ -843,7 +850,7 @@ test('compact v2 encodeReview and decodeCompactSnapshot round-trip all record/gr
     decisions: [decSame, decDiff]
   };
   const state = {
-    schemaVersion: 1, revision: 7, active: snap,
+    schemaVersion: 2, revision: 7, active: snap,
     previous: {active: null, sameActive: true, excluded: ['Item.indRules']},
     excluded: [], publisherId: 'gm1', publishedAt: 1700000001234, operation: 'apply'
   };
@@ -859,7 +866,7 @@ test('compact v2 encodeReview and decodeCompactSnapshot round-trip all record/gr
     value: {fingerprint: fingerprintHash('p'), nameFingerprint: null, key: null, warning: null, reason: 'origin'},
     enumerable: true, writable: true, configurable: true
   });
-  const fullPrevState = {schemaVersion: 1, revision: 8, active: snapWithProto, previous: {active: snap, excluded: []}, excluded: ['__proto__']};
+  const fullPrevState = {schemaVersion: 2, revision: 8, active: snapWithProto, previous: {active: snap, excluded: []}, excluded: ['__proto__']};
   const wireFull = JSON.parse(JSON.stringify(encodeReview(fullPrevState)));
   const decodedFull = readReview(wireFull);
   assert.equal(Object.hasOwn(decodedFull.active.records, '__proto__'), true);
@@ -873,8 +880,9 @@ test('compact v2 encodeReview and decodeCompactSnapshot round-trip all record/gr
     c => { c.p.push('extra'); },
     c => { c.r[0][0][2] = 999; },
     c => { c.r[c.p.indexOf('')].find(t => t[0] === 'Item.indRules')[2] = -999; },
-    c => { c.p.push('Compendium.a.b.Item.'); c.r.push([['1', 'dup']]); },
-    c => { c.r[0] = c.r[0].filter(t => t[0] !== '1'); c.r[0].push(['1', 'x']); },
+    c => { c.p.push('Compendium.a.b.Item.'); c.r.push([['1', fingerprintHash('dup')]]); },
+    c => { c.r[0] = c.r[0].filter(t => t[0] !== '1'); c.r[0].push(['1', fingerprintHash('x')]); },
+    c => { c.r[0][0][1] = '["Item","spell","alpha","2014",1,"abj",null]'; },
     c => { c.g[0][0] = c.g[1][0]; },
     c => { c.d[0].members.pop(); },
     c => { c.g[2][7].members = ['Item.worldFeat']; }
@@ -890,14 +898,12 @@ test('compact v2 encodeReview and decodeCompactSnapshot round-trip all record/gr
   }), /Invalid undo state/);
 });
 
-test('hashed fingerprints remain backwards-compatible with legacy raw-JSON v0.1.14 snapshots and detect mutations', async () => {
+test('hashed fingerprints detect mutations and legacy schemaVersion 1 or raw-JSON fingerprints are rejected', () => {
   const fpA = fingerprintHash('["Item","spell","alpha","2014",1,"abj",null]');
   const fpB = fingerprintHash('["Item","spell","alpha","2014",2,"abj",null]');
   assert.match(fpA, /^h1:[A-Za-z0-9_-]{22}$/);
   assert.equal(fpA, fingerprintHash('["Item","spell","alpha","2014",1,"abj",null]'));
   assert.notEqual(fpA, fpB);
-  assert.equal(fingerprintsMatch('["Item","spell","alpha","2014",1,"abj",null]', fpA), true);
-  assert.equal(fingerprintsMatch('["Item","spell","alpha","2014",2,"abj",null]', fpA), false);
 
   const s1 = spell('s1', {name: 'Alpha', system: {identifier: 'alpha', source: {book: 'PHB', rules: '2014'}, level: 1, school: 'abj'}});
   const s2 = spell('s2', {name: 'Alpha 2', system: {identifier: 'alpha', source: {book: 'PHB', rules: '2014'}, level: 1, school: 'abj'}});
@@ -905,39 +911,67 @@ test('hashed fingerprints remain backwards-compatible with legacy raw-JSON v0.1.
   const f2 = {item: {uuid: 'Compendium.fixture.spells.Item.f2', package: 'fixture.spells', name: 'Feat 2', documentType: 'Item', subType: 'feat', system: {identifier: 'feat-1', type: {value: 'feat', subtype: '', baseItem: ''}, requirements: '', prerequisites: {}, source: {book: 'PHB', rules: '2014'}}}};
   const rows = [s1, s2, f1, f2];
   const env = groupingFixture().environment;
-  const legacySaved = {
+
+  const legacyV1 = {
     schemaVersion: 1, revision: 1, excluded: [], previous: null,
     active: {
       version: 1, ruleVersion: GROUP_RULE_VERSION, createdAt: 1, includeRisk: false, decisions: [],
       records: {
-        [s1.item.uuid]: {fingerprint: '["Item","spell","alpha","2014",1,"abj",null]', nameFingerprint: null, key: 'spell:2014:alpha', warning: null, reason: null},
-        [s2.item.uuid]: {fingerprint: '["Item","spell","alpha","2014",1,"abj",null]', nameFingerprint: null, key: 'spell:2014:alpha', warning: null, reason: null},
-        [f1.item.uuid]: {fingerprint: '["identity-v2","Item","feat","feat-1","2014",{"category":"feat","subtype":"","baseItem":"","owners":[],"level":null,"prerequisites":[],"requirements":""},null]', nameFingerprint: null, key: 'feat-key', warning: null, reason: null},
-        [f2.item.uuid]: {fingerprint: '["identity-v2","Item","feat","feat-1","2014",{"category":"feat","subtype":"","baseItem":"","owners":[],"level":null,"prerequisites":[],"requirements":""},null]', nameFingerprint: null, key: 'feat-key', warning: null, reason: null}
+        [s1.item.uuid]: {fingerprint: fpA, nameFingerprint: null, key: 'spell:2014:alpha', warning: null, reason: null},
+        [s2.item.uuid]: {fingerprint: fpA, nameFingerprint: null, key: 'spell:2014:alpha', warning: null, reason: null}
       },
       groups: {
-        'spell:2014:alpha': {kind: 'spell', context: null, rules: '2014', level: 1, school: 'abj', risk: null, reason: 'identifier', members: [s1.item.uuid, s2.item.uuid]},
-        'feat-key': {kind: 'feat', context: {category: 'feat', subtype: '', baseItem: '', owners: [], level: null, prerequisites: [], requirements: ''}, rules: '2014', risk: null, reason: 'item-identity', members: [f1.item.uuid, f2.item.uuid]}
+        'spell:2014:alpha': {kind: 'spell', context: null, rules: '2014', level: 1, school: 'abj', risk: null, reason: 'identifier', members: [s1.item.uuid, s2.item.uuid]}
       }
     }
   };
+  for (const bad of [
+    legacyV1,
+    {
+      schemaVersion: 2, revision: 1, excluded: [], previous: null,
+      active: {
+        version: 1, ruleVersion: GROUP_RULE_VERSION,
+        p: ['Compendium.fixture.spells.Item.'],
+        r: [[['s1', '["Item","spell","alpha","2014",1,"abj",null]', 0], ['s2', fpA, 0]]],
+        g: [['spell:2014:alpha', 'spell', '2014', null, 'identifier', 1, 'abj']],
+        d: []
+      }
+    }
+  ]) {
+    const rejected = new CatalogService({
+      index: () => ({status: 'ready', results: rows}),
+      environment: () => env,
+      load: () => bad,
+      save: async () => {}
+    });
+    assert.equal(rejected.getStatus().status, 'failed');
+    assert.equal(rejected.getStatus().reason, 'invalid-review');
+    assert.throws(() => rejected.read(), {code: 'invalid-review'});
+  }
+
   const svc = new CatalogService({
     index: () => ({status: 'ready', results: rows}),
     environment: () => env,
-    load: () => legacySaved,
+    load: () => null,
     save: async () => {}
   });
-  const view = svc.read();
+  const validSnap = svc.makeSnapshot({includeRisk: false});
+  const reloaded = new CatalogService({
+    index: () => ({status: 'ready', results: rows}),
+    environment: () => env,
+    load: () => encodeReview({schemaVersion: 2, revision: 1, active: validSnap, previous: null, excluded: []}),
+    save: async () => {}
+  });
+  const view = reloaded.read();
   assert.equal(view.groups.size, 2);
   assert.equal(view.entries.get(s1.item.uuid).key, 'spell:2014:alpha');
-  assert.equal(view.entries.get(f1.item.uuid).key, 'feat-key');
   assert.equal(view.entries.get(s1.item.uuid).warning, null);
 
-  // Mutating an item immediately invalidates legacy raw-JSON fingerprint match.
+  // Mutating an item immediately invalidates hashed fingerprint match.
   s1.item.system.level = 3;
-  svc.invalidate('index', ['identity']);
-  assert.equal(svc.getMember(s1.item.uuid).warning, 'identity');
-  assert.equal(svc.getMember(s1.item.uuid).key, null);
+  reloaded.invalidate('index', ['identity']);
+  assert.equal(reloaded.getMember(s1.item.uuid).warning, 'identity');
+  assert.equal(reloaded.getMember(s1.item.uuid).key, null);
 });
 
 test('lazy nameEvidence skips normal reads and planAliases handles single-to-multi candidate promotion accurately', () => {

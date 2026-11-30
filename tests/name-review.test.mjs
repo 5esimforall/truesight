@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
 import {calculateGrouping,describeGroupingIndex} from '../module/scripts/catalog/identity.mjs';
 import {comparePair,buildNameSets,decisionEvidence} from '../module/scripts/catalog/name-review.mjs';
-import {validSnapshot} from '../module/scripts/catalog/state.mjs';
+import {encodeSnapshot, decodeCompactSnapshot} from '../module/scripts/catalog/state.mjs';
 import {spell} from './catalog-fixture.mjs';
+const validateCompact = s => { try { return decodeCompactSnapshot(encodeSnapshot(s)); } catch { return null; } };
 const env={system:{id:'dnd5e'},packs:new Map(),modules:new Map()};
 const id=n=>`Compendium.fixture.spells.Item.${n}`;
 const same=(a,b,extra={})=>({left:id(a),right:id(b),kind:'same',reason:'Reviewed the rule text',...extra});
@@ -61,7 +62,7 @@ test('same-content confirmation previews full affected groups, preserves conflic
  assert.ok(preview.decision.clues.some(pair=>pair.clues.some(c=>c.field==='school')));
  await s.apply(preview.id);assert.equal(pending(s).length,0);assert.equal(s.read().groups.size,1);
  const key=s.getMember(id('a')).key;assert.equal(s.getMember(id('c')).key,key);assert.equal(s.getMember(id('c')).names[0],'Example Spell');
- assert.ok(validSnapshot(f.saved.active));
+ assert.ok(decodeCompactSnapshot(f.saved.active));
  const reload=fixture(rows,f.saved).service;assert.equal(reload.getMember(id('c')).key,key);
  await apply(reload);assert.equal(reload.getMember(id('c')).key,key);
  await s.undo();assert.deepEqual(s.read().groups,before.groups);assert.equal(s.getMember(id('c')).key,null);
@@ -87,9 +88,9 @@ test('different-content decision has a reason, persists, invalidates with eviden
 
 test('old and malformed decisions are rejected rather than migrated',async()=>{
  const f=fixture([spell('a'),spell('b')]);await f.service.apply(f.service.previewNameDecision(different('a','b')).id);
- assert.ok(validSnapshot(f.saved.active));
+ assert.ok(decodeCompactSnapshot(f.saved.active));
  for(const mutate of [s=>delete s.decisions,s=>s.ruleVersion=2,s=>s.decisions[0].members.push('not-indexed'),s=>s.decisions[0].reason='',s=>s.decisions[0].evidence={},s=>s.decisions[0].kind='merge']) {
-  const state=structuredClone(f.saved.active);mutate(state);assert.equal(validSnapshot(state),null);
+  const state=structuredClone(f.service.state.active);mutate(state);assert.equal(validateCompact(state),null);
  }
 });
 
@@ -128,7 +129,7 @@ test('saved decisions can be inspected and explicitly revoked after later review
  const sameFixture=fixture([spell('a'),spell('b')]);const ss=sameFixture.service;
  await ss.apply(ss.previewNameDecision(same('a','b')).id);
  const key=ss.readNameDecisions()[0].key;await ss.apply(ss.previewNameDecision({kind:'revoke',key}).id);
- assert.equal(ss.read().groups.size,0);assert.equal(pending(ss).length,1);assert.ok(validSnapshot(sameFixture.saved.active));
+ assert.equal(ss.read().groups.size,0);assert.equal(pending(ss).length,1);assert.ok(decodeCompactSnapshot(sameFixture.saved.active));
 });
 
 test('names, access changes and newly separated evidence stale previews, and hidden decisions never leak through review APIs',async()=>{
@@ -138,7 +139,7 @@ test('names, access changes and newly separated evidence stale previews, and hid
  }
  const rows=[spell('a'),spell('b')],f=fixture(rows),s=f.service;await s.apply(s.previewNameDecision(different('a','b')).id);
  rows.pop();assert.equal(s.readNameDecisions().length,0);assert.equal(s.readNameReview().entries,0);
- assert.throws(()=>s.previewNameDecision({kind:'revoke',key:f.saved.active.decisions[0].key}),{code:'name-set-unavailable'});
+ assert.throws(()=>s.previewNameDecision({kind:'revoke',key:f.service.state.active.decisions[0].key}),{code:'name-set-unavailable'});
 });
 
 test('missing members in an existing group prevent partial manual merges and failed writes preserve both review and decisions',async()=>{
@@ -152,12 +153,12 @@ test('separation decisions preview both complete sides and preserve them across 
  const rows=[spell('a'),spell('b'),spell('c',{system:{identifier:'another'}})],f=fixture(rows),s=f.service;await apply(s);
  const p=s.previewNameDecision(different('a','c'));assert.equal(p.decision.members.length,3);assert.deepEqual(p.decision.sides,[[id('a'),id('b')],[id('c')]]);
  await s.apply(p.id);assert.equal(pending(s).length,0);await apply(s);assert.equal(pending(s).length,0);assert.equal(s.getMember(id('a')).key,s.getMember(id('b')).key);
- assert.ok(validSnapshot(f.saved.active));
+ assert.ok(decodeCompactSnapshot(f.saved.active));
  // Explicit decisions still prevent automatic regrouping when contexts match.
  const auto=fixture([spell('a'),spell('b'),spell('c')]);
  const ss=auto.service;await ss.apply(ss.previewNameDecision(same('a','b')).id);await ss.apply(ss.previewNameDecision(different('a','c')).id);
  await apply(ss);assert.equal(ss.getMember(id('a')).key,ss.getMember(id('b')).key);assert.equal(ss.getMember(id('c')).key,null);assert.equal(pending(ss).length,0);
- assert.ok(validSnapshot(auto.saved.active));
+ assert.ok(decodeCompactSnapshot(auto.saved.active));
 });
 
 test('Set-valued prerequisites are plain detached evidence and changes reopen an otherwise incomplete identity',async()=>{

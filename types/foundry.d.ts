@@ -7,7 +7,6 @@ import type {
   CatalogRevisions,
   CatalogStatusState,
   PersistedReviewStateV2,
-  ReviewState,
   TruesightApi,
 } from "./api-v1.d.ts";
 
@@ -117,7 +116,6 @@ export interface PlutoniumUrlUtil {
 }
 
 export type PersistedReviewSetting =
-  | { [K in keyof ReviewState]: ReviewState[K] }
   | { [K in keyof PersistedReviewStateV2]: PersistedReviewStateV2[K] }
   | null;
 

@@ -1,7 +1,7 @@
 // @ts-check
 import { identifySource, prepareSourceEnvironment, extractPackId, extractPackIdFromUuid, getPackSourceMeta } from "./source-resolution.mjs";
 import {IDENTITY_FIELDS, DOCUMENT_TYPES, validIdentifier, prepareOwners, itemContext} from "./item-identity.mjs";
-import {fingerprintHash, fingerprintsMatch} from "./fingerprint.mjs";
+import {fingerprintHash} from "./fingerprint.mjs";
 
 import {decisionCurrent} from './name-review.mjs';
 
@@ -625,7 +625,7 @@ export function buildDescribedGroupingCatalog(described,snapshot=null,preference
     const previous=snapRecords?.[entry.uuid];
     const prevKey=previous?.key;
     const group=prevKey&&snapGroups?snapGroups[prevKey]:undefined,manual=group?.reason==='reviewed-name';
-    const current=Boolean(previous&&fingerprintsMatch(previous.fingerprint,entry.fingerprint)&&(!previous.nameFingerprint||previous.nameFingerprint===entry.nameFingerprint)&&(!manual||confirmed.has(/** @type {string} */ (prevKey))));
+    const current=Boolean(previous&&previous.fingerprint===entry.fingerprint&&(!previous.nameFingerprint||previous.nameFingerprint===entry.nameFingerprint)&&(!manual||confirmed.has(/** @type {string} */ (prevKey))));
     const isExcluded=excluded.has(entry.uuid);
     if(!current||!validRule||(previous?.warning==="excluded")!==isExcluded)changed++;
     if(prevKey&&!current)entry.warning=entry.warning||"identity";

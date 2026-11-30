@@ -4,10 +4,12 @@ import {readFileSync} from 'node:fs';
 import {calculateGrouping, describeGroupingIndex, GROUP_INDEX_FIELDS, GROUP_RULE_VERSION} from '../module/scripts/catalog/identity.mjs';
 import {ITEM_TYPES, DOCUMENT_TYPES} from '../module/scripts/catalog/item-identity.mjs';
 import {CatalogService} from '../module/scripts/catalog/service.mjs';
-import {validSnapshot, readReview} from '../module/scripts/catalog/state.mjs';
+import {encodeReview, encodeSnapshot, decodeCompactSnapshot, readReview} from '../module/scripts/catalog/state.mjs';
+import {fingerprintHash} from '../module/scripts/catalog/fingerprint.mjs';
 import {reviewRows} from '../module/scripts/review-model.mjs';
 import {classifyChange} from '../module/scripts/changes.mjs';
 import {spell} from './catalog-fixture.mjs';
+const validateCompact = s => { try { return decodeCompactSnapshot(encodeSnapshot(s)); } catch { return null; } };
 const environment = {system:{id:'dnd5e'},packs:new Map(),modules:new Map()};
 const uuid = id => `Compendium.fixture.items.Item.${id}`;
 function item(id, type='feat', system={}, patch={}) {
@@ -42,7 +44,7 @@ test('Indomitable normalizes grants, bilingual class names and numbered requirem
   assert.equal(featureGroups[0].context.level,9);
   assert.deepEqual(featureGroups[0].context.owners,[{type:'class',identifier:'fighter',classIdentifier:null}]);
   assert.equal(featureGroups[0].reason,'item-identity');
-  assert.deepEqual(rows,before);assert.ok(validSnapshot(snapshot));
+  assert.deepEqual(rows,before);assert.ok(validateCompact(snapshot));
 });
 
 test('every known Item type has a grouping policy, including registered extension types',()=>{
@@ -52,7 +54,7 @@ test('every known Item type has a grouping policy, including registered extensio
       type:{value:type==='feat'?'feat':'example',subtype:'',baseItem:''},
       classIdentifier:type==='subclass'?'fighter':undefined,level:1,school:'abj'};
     const snapshot=calculateGrouping([item('a',type,system),item('b',type,system)],{...environment,system:{id:'dnd5e',documentTypes:{Item:declared}}});
-    assert.equal(Object.keys(snapshot.groups).length,1,type);assert.ok(record(snapshot,'a').key,type);assert.ok(validSnapshot(snapshot),type);
+    assert.equal(Object.keys(snapshot.groups).length,1,type);assert.ok(record(snapshot,'a').key,type);assert.ok(validateCompact(snapshot),type);
   }
 });
 
@@ -115,7 +117,7 @@ test('all known non-Item documents use direct provenance without warning on unco
     const rows=['source','copy'].map(id=>({item:{uuid:`Compendium.fixture.docs.${documentType}.${id}`,documentType,
       subType:'example',name:'Same',_stats:id==='copy'?{compendiumSource:source}:{}}}));
     const snapshot=calculateGrouping(rows,environment);
-    assert.equal(Object.keys(snapshot.groups).length,1,documentType);assert.ok(validSnapshot(snapshot),documentType);
+    assert.equal(Object.keys(snapshot.groups).length,1,documentType);assert.ok(validateCompact(snapshot),documentType);
     delete rows[1].item._stats.compendiumSource;
     const independent=calculateGrouping(rows,environment);
     assert.equal(Object.keys(independent.groups).length,0,documentType);
@@ -129,7 +131,7 @@ test('all known non-Item documents use direct provenance without warning on unco
   }
 });
 
-test('legacy ruleVersion 3 snapshots with origin warnings clear ungrouped monster warnings without dropping provenance groups',()=>{
+test('ruleVersion 3 snapshots with stale origin warnings clear ungrouped monster warnings without dropping provenance groups',()=>{
   const source='Compendium.dnd5e.monsters.Actor.goblin';
   const rows=[
     {item:{uuid:source,documentType:'Actor',subType:'npc',name:'Goblin',system:{source:{rules:'2014'}},_stats:{}}},
@@ -139,12 +141,12 @@ test('legacy ruleVersion 3 snapshots with origin warnings clear ungrouped monste
   ];
   const current=calculateGrouping(rows,environment);
   const groupKey=Object.keys(current.groups)[0];
-  const legacy=structuredClone(current);
+  const stale=structuredClone(current);
   for(const id of ['Compendium.dnd5e.monsters.Actor.dragon','Actor.worldNpc']) {
-    legacy.records[id]={fingerprint:JSON.stringify(['identity-v2','Actor','npc',null,null,{documentType:'Actor',type:'npc',origin:null},'origin']),
+    stale.records[id]={fingerprint:fingerprintHash(JSON.stringify(['identity-v2','Actor','npc',null,null,{documentType:'Actor',type:'npc',origin:null},'origin'])),
       nameFingerprint:null,key:null,warning:'origin',reason:'origin'};
   }
-  const s=service(rows,{schemaVersion:1,revision:4,active:legacy,previous:null,excluded:[]});
+  const s=service(rows,encodeReview({schemaVersion:2,revision:4,active:stale,previous:null,excluded:[]}));
   const view=s.read();
   assert.equal(view.groups.size,1);
   assert.equal(view.entries.get(source).key,groupKey);
@@ -165,7 +167,7 @@ test('applying and reloading records every entry, leaves no supported type perpe
   assert.equal([...view.entries.values()].filter(e=>e.status==='pending').length,0);
   const actual=reviewRows(view).filter(r=>r.independent).map(r=>[r.key,r.reason]);
   assert.deepEqual(actual,preview.independent.map(r=>[r.uuid,r.reason]));
-  const reloaded=service(rows,s.state);assert.equal(reloaded.getMember(uuid('gps')).key,s.getMember(uuid('gps')).key);
+  const reloaded=service(rows,encodeReview(s.state));assert.equal(reloaded.getMember(uuid('gps')).key,s.getMember(uuid('gps')).key);
   s.dispose();reloaded.dispose();
 });
 
@@ -185,17 +187,23 @@ test('owner changes invalidate membership and stale previews; display names and 
   assert.ok(!classifyChange('updateItem',{type:'feat'},{name:'不屈'}).includes('identity'));
 });
 
-test('past rule versions are rejected and invalid-cache reset discards all members and undo instead of migrating',async()=>{
+test('past rule versions and legacy schemaVersion 1 are rejected and invalid-cache reset discards all members and undo instead of migrating',async()=>{
   const old=calculateGrouping([spell('a'),spell('b')],environment);old.ruleVersion=1;
-  const persisted={schemaVersion:1,revision:7,active:old,previous:{active:old,excluded:[]},excluded:['old']};
-  assert.equal(validSnapshot(old),null);assert.throws(()=>readReview(persisted),/Invalid review cache/);
-  const s=service(indomitable(),persisted);
-  assert.equal(s.getStatus().reason,'invalid-review');assert.equal(s.state.active,null);assert.equal(s.state.previous,null);
-  assert.equal(s.previews.size,0);assert.deepEqual(s.state.excluded,[]);
-  await s.discardInvalidReview();assert.equal(s.getStatus().status,'unreviewed');assert.equal(s.state.revision,8);
-  assert.equal(s.state.active,null);assert.equal(s.state.previous,null);assert.deepEqual(s.state.excluded,[]);
-  assert.equal(s.getMember(uuid('gps')).status,'pending');
-  await s.apply(s.preview().id);assert.equal(s.read().groups.size,2);s.dispose();
+  const compactOld=encodeSnapshot(old);
+  const persistedOldRule={schemaVersion:2,revision:7,active:compactOld,previous:{active:compactOld,excluded:[]},excluded:['old']};
+  const persistedV1={schemaVersion:1,revision:7,active:old,previous:{active:old,excluded:[]},excluded:['old']};
+  assert.equal(decodeCompactSnapshot(compactOld),null);
+  assert.throws(()=>readReview(persistedOldRule),/Invalid review cache/);
+  assert.throws(()=>readReview(persistedV1),/Invalid review cache/);
+  for (const persisted of [persistedOldRule, persistedV1]) {
+    const s=service(indomitable(),persisted);
+    assert.equal(s.getStatus().reason,'invalid-review');assert.equal(s.state.active,null);assert.equal(s.state.previous,null);
+    assert.equal(s.previews.size,0);assert.deepEqual(s.state.excluded,[]);
+    await s.discardInvalidReview();assert.equal(s.getStatus().status,'unreviewed');assert.equal(s.state.revision,8);
+    assert.equal(s.state.active,null);assert.equal(s.state.previous,null);assert.deepEqual(s.state.excluded,[]);
+    assert.equal(s.getMember(uuid('gps')).status,'pending');
+    await s.apply(s.preview().id);assert.equal(s.read().groups.size,2);s.dispose();
+  }
 });
 
 test('reason labels are available in both languages and type coverage follows the installed schema when supplied',()=>{
@@ -220,7 +228,7 @@ test('malformed metadata, source conflicts and direct provenance never create un
   const snapshot=calculateGrouping(rows,environment);
   for(const id of ['prerequisite','category','bonus'])assert.equal(record(snapshot,id).reason,'type-context');
   assert.equal(record(snapshot,'edition').reason,'edition');assert.equal(record(snapshot,'source').reason,'source');
-  assert.equal(record(snapshot,'oversized').reason,'context-size');assert.ok(validSnapshot(snapshot));
+  assert.equal(record(snapshot,'oversized').reason,'context-size');assert.ok(validateCompact(snapshot));
   const origin='Compendium.fixture.monsters.Item.bite';
   const monster=[item('a','feat',{type:{value:'monster'},requirements:''},{_stats:{compendiumSource:origin}}),
     item('b','feat',{type:{value:'monster'},requirements:''},{_stats:{compendiumSource:origin}})];
@@ -250,7 +258,7 @@ test('general feats retain class prerequisites as constraints rather than discar
   assert.equal(Object.keys(snapshot.groups).length,0);assert.equal(record(snapshot,'a').reason,'context-difference');
   const malformed=item('bad','feat',{requirements:5});assert.equal(record(calculateGrouping([fighter(),malformed],environment),'bad').reason,'type-context');
   const custom=calculateGrouping([item('a','custom_type'),item('b','custom_type')],{...environment,system:{id:'dnd5e',documentTypes:{Item:{custom_type:{}}}}});
-  assert.equal(Object.keys(custom.groups).length,1);assert.ok(validSnapshot(custom));
+  assert.equal(Object.keys(custom.groups).length,1);assert.ok(validateCompact(custom));
 });
 
 test('invalid snapshots reject unknown reasons and inappropriate group protocols',()=>{
@@ -259,5 +267,5 @@ test('invalid snapshots reject unknown reasons and inappropriate group protocols
     s=>{record(s,'gps').reason={code:'no-match'};},s=>{record(s,'gps').warning='unrecognized';},
     s=>{Object.values(s.groups)[0].rules=null;},s=>{Object.values(s.groups)[0].reason='source-suffix';},
     s=>{Object.values(s.groups)[0].context=null;}
-  ]) {const copy=structuredClone(snapshot);mutate(copy);assert.equal(validSnapshot(copy),null);}
+  ]) {const copy=structuredClone(snapshot);mutate(copy);assert.equal(validateCompact(copy),null);}
 });

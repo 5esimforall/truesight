@@ -96,14 +96,3 @@ export function fingerprintHash(str) {
   h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
   return 'h1:' + toBase64Url128(h1 >>> 0, h2 >>> 0, h3 >>> 0, h4 >>> 0);
 }
-
-/**
- * Matches either current compact digest strings or legacy raw-JSON fingerprints
- * stored by v0.1.14/v0.1.15 worlds (`'[...]'`).
- * @param {string} stored
- * @param {string} current
- * @returns {boolean}
- */
-export function fingerprintsMatch(stored, current) {
-  return stored === current || (stored.charCodeAt(0) === 91 && fingerprintHash(stored) === current);
-}

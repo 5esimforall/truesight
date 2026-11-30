@@ -3,7 +3,6 @@ import {createRefreshQueue} from './names/refresh.mjs';
 import {createPlutoniumCnProvider} from './providers/plutonium-cn.mjs';
 import {createPublisher} from './catalog/publisher.mjs';
 import {CatalogService, CatalogError} from './catalog/service.mjs';
-import {encodeReview} from './catalog/state.mjs';
 import {GROUP_INDEX_FIELDS, canonicalUuid} from './catalog/identity.mjs';
 import {classifyChange, isLocalDocumentChange, isEmbeddedActorItem, isTokenDocument, isNonCharacterActor, INDEXED_DOCUMENT_TYPES} from './changes.mjs';
 
@@ -14,7 +13,7 @@ import {classifyChange, isLocalDocumentChange, isEmbeddedActorItem, isTokenDocum
  * @typedef {import('../../types/api-v1.d.ts').LookupCollection<import('../../types/api-v1.d.ts').VirtualPackLike>} VirtualPackCollection
  * @typedef {import('../../types/api-v1.d.ts').PackProviderInput} PackProviderInput
  * @typedef {import('../../types/api-v1.d.ts').PublicationInput} PublicationInput
- * @typedef {import('../../types/api-v1.d.ts').ReviewState} ReviewState
+ * @typedef {import('../../types/api-v1.d.ts').PersistedReviewStateV2} PersistedReviewStateV2
  * @typedef {import('../../types/api-v1.d.ts').VirtualPackLike} VirtualPackLike
  * @typedef {import('../../types/foundry.d.ts').ParserGlobal} ParserGlobal
  * @typedef {import('../../types/foundry.d.ts').PersistedReviewSetting} PersistedReviewSetting
@@ -449,9 +448,9 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
         }
         const status = publisher.status();
         if (!status.canPublish) throw new CatalogError(status.publishReason ?? 'review-forbidden');
-        /** @type {ReviewState} */
+        /** @type {PersistedReviewStateV2} */
         const next = {...state, publisherId: game.user?.id ?? undefined, publishedAt: Date.now(), operation: reason};
-        await game.settings.set(MODULE_ID, key, encodeReview(/** @type {ReviewState} */ (next)));
+        await game.settings.set(MODULE_ID, key, next);
         return next;
       } finally { publisher.end(); }
     },
