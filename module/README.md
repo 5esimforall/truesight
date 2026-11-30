@@ -76,6 +76,7 @@ const member = catalog.getMember('Compendium.package.pack.Item.id');
 - `previewExclusion({uuid, excluded})`：预览单条身份排除（`true`）或解除排除（`false`），返回标准预览及 `exclusion` 的操作对象、受影响成员、前后关系和 `restored` 状态。通过 `apply(id)` 明确发布；不重算其他组，不批准新关系。原立即写入的 `exclude` 与批量恢复的 `restoreExcluded` 接口已移除。
 - `openReview({memberUuid}?)`：打开独立管理入口；可携带规范成员 UUID 定位当前完整组或独立条目。只定位，不修改审核；目标缺失明确提示。
 - `registerPublications(id, records)` / `unregisterPublications(id)`：共享书目扩展。返回的注销函数只撤去本次注册，不会删除后来的同名替换。
+- `registerPackProvider(id, packs)` / `unregisterPackProvider(id)`：注册或撤回只读虚拟合集提供方（如离线冷库按需开启的合集）。与 `registerPublications` 一样由提供方独占其 ID，仅参与索引归一化与名称证据，不修改原生 `game.packs`；返回的注销函数只撤去本次注册。
 - 声明式书目使用 `flags.truesight.publications`。
 - `sourceEnvironment()`：当前来源解析上下文，供搜索展示等消费者使用。
 
@@ -176,3 +177,8 @@ CPR/GPS/MISC 适配监听相关证据变更重建计划；普通条目或名称�
 - `truesight.review` 新增 `schemaVersion: 2` 紧凑持久化编码（UUID 前缀字典、整数原因码、元组记录并按序重建成员列表），同时兼容读取既有 `schemaVersion: 1` 与原始 JSON 指纹快照，现有世界审核数据平滑保留。
 - 采用同步 128 位确定性哈希摘要替代原始条目指纹字符串（规则版本保持 v3），显著缩小持久化体积并加速序列化与校验对比。
 - 优化运行时热点路径：按需懒解析 `nameEvidence`、跳过非法术条目的 `describe` 额外开销、单遍完成 `validateAndCloneSnapshot` 校验、为单成员分组使用轻量桶结构、定形克隆规范化上下文、改为两级包/书目缓存查找并扁平化 `planAliases` 候选结构。
+
+## v0.1.17：只读虚拟合集提供方
+
+- 新增 `catalog.registerPackProvider(id, packs)` 与 `catalog.unregisterPackProvider(id)` 只读虚拟合集扩展入口，供 Cold Fish 等离线只读合集提供方按需接入索引归一化、规则归组与名称语料；注销句柄只撤回本次注册，不改动原生 `game.packs`。
+- 虚拟合集沿用既有权限校验与增量刷新管线，API v1、聚类规则版本（v3）与现有世界审核持久化格式保持兼容。
