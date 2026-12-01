@@ -192,3 +192,8 @@ CPR/GPS/MISC 适配监听相关证据变更重建计划；普通条目或名称�
 
 - `catalog` 从原生及虚拟合集元数据读取 `flags.truesight.delivery`（`cold` / `fallback`），将有效交付层级标签透传至成员 `entry.tags`（非 `cold` / `fallback` 值忽略），同时保留既有 `automation` 标签。
 - 条目指纹（`fingerprint`）、API v1 契约与 `truesight.review` `schemaVersion: 2` 持久化结构保持不变，无需清空既有世界审核。
+
+## v0.1.20：识别 Neptunium 英文原名证据
+
+- 索引字段、聚类身份与名称证据管线识别 `flags.neptunium.englishName`，使按需导入的纯中文条目与合集/世界条目在归组、译名语料提取及 `resolveItemAlias` 消歧中共享英文原名证据。
+- 聚类规则版本（v3）、API v1 契约与 `truesight.review` `schemaVersion: 2` 持久化结构保持兼容。
