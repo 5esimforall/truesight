@@ -2,12 +2,25 @@
   "id": "truesight",
   "title": "真实视觉 · Truesight",
   "description": "共享规则身份、来源解析、审核成员关系与名称证据。 Shared rule identity, sources, reviewed membership and name evidence.",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "compatibility": {
     "minimum": "13",
     "verified": "13",
     "maximum": "13"
   },
+  "authors": [
+    {
+      "name": "5esimforall",
+      "url": "https://github.com/5esimforall"
+    }
+  ],
+  "url": "https://github.com/5esimforall/truesight",
+  "license": "https://github.com/5esimforall/truesight/blob/main/LICENSE",
+  "readme": "https://github.com/5esimforall/truesight/blob/main/README.md",
+  "bugs": "https://github.com/5esimforall/truesight/issues",
+  "changelog": "https://github.com/5esimforall/truesight/releases",
+  "manifest": "https://github.com/5esimforall/truesight/releases/latest/download/module.json",
+  "download": "https://github.com/5esimforall/truesight/releases/download/v0.1.21/truesight-v0.1.21.zip",
   "esmodules": [
     "scripts/main.mjs"
   ],
