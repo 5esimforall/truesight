@@ -230,3 +230,90 @@ test('ReviewWindow render cache updates across filter switches, search, paginati
  hook({changes: ['review'], reason: 'review-reset'});
  assert.equal(findButton(root, 'UI.Apply').hidden, true);
 });
+
+test('ReviewWindow preserves list and detail scroll positions on row selection and same-row re-renders', async t => {
+ const {spell} = await import('./catalog-fixture.mjs');
+ const {rows: baseRows, environment: baseEnv} = groupingFixture();
+ const rows = [
+  ...baseRows,
+  spell('mirrorA', {name: 'Mirror Spell', system: {identifier: 'mirror-a', source: {rules: '2014', book: 'PHB'}}}),
+  spell('mirrorB', {name: 'Mirror Spell', system: {identifier: 'mirror-b', source: {rules: '2014', book: 'TCE'}}}),
+  ...Array.from({length: 60}, (_, i) => [
+   spell(`${i}a`, {name: `GroupSpell ${i}`, system: {identifier: `gs-${i}`}}),
+   spell(`${i}b`, {name: `GroupSpell ${i}`, system: {identifier: `gs-${i}`}})
+  ]).flat()
+ ];
+ const service = new CatalogService({
+  index: () => ({status: 'ready', results: rows}),
+  environment: () => baseEnv,
+  load: () => null,
+  save: async () => {}
+ });
+ service.loadRuleEvidence = async ids => ids.map(uuid => ({uuid, status: 'ready', text: 'Rule text for ' + uuid}));
+ await service.apply(service.preview().id);
+ const keys = ['game', 'document', 'foundry', 'Hooks'], before = Object.fromEntries(keys.map(k => [k, globalThis[k]]));
+ t.after(() => Object.assign(globalThis, before));
+ globalThis.game = {i18n: {localize: k => k}};
+ globalThis.document = {createElement: t => new Element(t), activeElement: null};
+ globalThis.foundry = {applications: {api: {ApplicationV2: class {}}}};
+ let hook;
+ globalThis.Hooks = {on: (_e, fn) => { hook = fn; return 1; }, off: () => {}};
+ connectCatalog(service);
+ const root = await new (reviewWindowClass())()._renderHTML();
+ const list = descendants(root).find(n => n.className === 'ts-list');
+ const detail = descendants(root).find(n => n.className === 'ts-detail');
+ list.scrollTop = 0;
+ detail.scrollTop = 0;
+
+ let listRebuilds = 0;
+ const origListReplace = list.replaceChildren.bind(list);
+ list.replaceChildren = (...nodes) => {
+  listRebuilds += 1;
+  list.scrollTop = 0;
+  return origListReplace(...nodes);
+ };
+ const origDetailReplace = detail.replaceChildren.bind(detail);
+ detail.replaceChildren = (...nodes) => {
+  detail.scrollTop = 0;
+  return origDetailReplace(...nodes);
+ };
+
+ // Selecting a different row reuses DOM buttons and preserves list scroll while resetting detail scroll.
+ list.scrollTop = 320;
+ detail.scrollTop = 180;
+ const initialRows = descendants(list).filter(n => n.className === 'ts-row');
+ const secondRow = initialRows[1];
+ await secondRow.onclick();
+ assert.equal(listRebuilds, 0);
+ assert.equal(descendants(list).filter(n => n.className === 'ts-row')[1], secondRow);
+ assert.equal(initialRows[0].attributes['aria-pressed'], 'false');
+ assert.equal(secondRow.attributes['aria-pressed'], 'true');
+ assert.equal(list.scrollTop, 320);
+ assert.equal(detail.scrollTop, 0);
+
+ // Hook refresh on the same view/row preserves both list and detail scroll positions.
+ detail.scrollTop = 180;
+ hook({changes: ['publication'], reason: 'publication'});
+ assert.equal(list.scrollTop, 320);
+ assert.equal(detail.scrollTop, 180);
+
+ // Changing page resets list scroll to top.
+ await findButton(root, 'UI.Next').onclick();
+ assert.equal(list.scrollTop, 0);
+
+ // In Name Review mode, loading pair rule comparison preserves both list and detail scroll positions.
+ await findButton(root, 'UI.Filter.names').onclick();
+ list.scrollTop = 210;
+ detail.scrollTop = 145;
+ listRebuilds = 0;
+ await findButton(detail, 'Names.CompareRules').onclick();
+ assert.equal(listRebuilds, 0);
+ assert.equal(list.scrollTop, 210);
+ assert.equal(detail.scrollTop, 145);
+
+ // Changing search query resets list scroll to top.
+ const searchInput = descendants(root).find(n => n.tag === 'input' && n.type === 'search');
+ searchInput.value = 'GroupSpell 1';
+ searchInput.oninput();
+ assert.equal(list.scrollTop, 0);
+});

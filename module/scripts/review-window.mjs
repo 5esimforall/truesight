@@ -98,12 +98,18 @@ export function reviewWindowClass() {
     const i18n = typeof game !== 'undefined' ? game.i18n : undefined;
     return t('Grouping.Error',{message:code && i18n?.has?.(`TRUESIGHT.Error.${code}`)?t(`Error.${code}`):msg});
    };
+   /** @param {any} el @returns {number} */
+   const readScrollTop = el => (el && typeof el.scrollTop === 'number' && Number.isFinite(el.scrollTop) ? el.scrollTop : 0);
+   /** @param {any} el @param {number} value */
+   const writeScrollTop = (el, value) => {
+    if (el && typeof el.scrollTop === 'number') el.scrollTop = Math.max(0, value);
+   };
    /**
     * @param {string} key
     * @param {() => void | Promise<void>} action
     * @returns {HTMLButtonElement}
     */
-   const button=(key,action)=>{const b=node('button',t(key));b.type='button';b.onclick=async()=>{if(busy||b.disabled)return;const focusKey=document.activeElement===b?b.getAttribute?.('data-ts-focus'):null;busy=true;error.textContent='';refreshActions();try{await action();}catch(e){if(e&&typeof e==='object'&&'code' in e&&e.code==='preview-stale'){resetPreview();load();}error.textContent=errorText(e);}finally{busy=false;render();if(focusPreview){/** @type {HTMLElement | null} */ (detail.querySelector?.('.ts-exclusion-preview'))?.focus();focusPreview=false;}else if(focusSelection){/** @type {HTMLElement | null} */ (list.querySelector?.('.ts-row[aria-pressed=true]'))?.focus();focusSelection=false;}else if(focusKey)/** @type {HTMLElement | undefined} */ ([...(root.querySelectorAll?.('[data-ts-focus]')??[])].find(el=>el.getAttribute('data-ts-focus')===focusKey))?.focus({preventScroll:true});}};return b;};
+   const button=(key,action)=>{const b=node('button',t(key));b.type='button';b.onclick=async()=>{if(busy||b.disabled)return;const focusKey=document.activeElement===b?b.getAttribute?.('data-ts-focus'):null;busy=true;error.textContent='';refreshActions();try{await action();}catch(e){if(e&&typeof e==='object'&&'code' in e&&e.code==='preview-stale'){resetPreview();load();}error.textContent=errorText(e);}finally{busy=false;render();if(focusPreview){/** @type {HTMLElement | null} */ (detail.querySelector?.('.ts-exclusion-preview'))?.focus?.({preventScroll:true});focusPreview=false;}else if(focusSelection){/** @type {HTMLElement | null} */ (list.querySelector?.('.ts-row[aria-pressed=true]'))?.focus?.({preventScroll:true});focusSelection=false;}else if(focusKey)/** @type {HTMLElement | undefined} */ ([...(root.querySelectorAll?.('[data-ts-focus]')??[])].find(el=>el.getAttribute('data-ts-focus')===focusKey))?.focus?.({preventScroll:true});}};return b;};
    const risk=node('input');risk.type='checkbox';risk.checked=Boolean(catalog.getStatus().includeRisk);
    const options=node('details',null,'ts-options'), optionLabel=node('label');optionLabel.append(risk,node('span',t('Grouping.IncludeRisk')));const optionMenu=node('div',null,'ts-menu');optionMenu.append(optionLabel);options.append(node('summary',t('UI.Options')),optionMenu);
    const resetPreview=()=>{preview=null;mode='current';filter='all';page=0;selected=undefined;};
@@ -151,8 +157,33 @@ export function reviewWindowClass() {
     }
     return card;
    };
+   /** @type {RenderModelCache | null} */
+   let renderCache = null;
+   /** @type {{ model: RenderModelCache; filter: string; query: string; reasonValue: string; visible: AnyDisplayRow[] } | null} */
+   let visibleCache = null;
+   /** @type {Map<string, HTMLButtonElement>} */
+   let renderedRowByKey = new Map();
+   /** @type {Map<string, AnyDisplayRow>} */
+   let currentSliceByKey = new Map();
+   /** @type {RenderModelCache | null} */
+   let renderedListModel = null;
+   let renderedListSig = '';
+   let renderedListContext = '';
+   /** @type {string | null} */
+   let renderedDetailKey = null;
+
+   /** @param {AnyDisplayRow | undefined} row @returns {string | null} */
+   const detailKeyFor = row => {
+    if (!view) return null;
+    if (mode === 'preview' && preview?.exclusion) {
+     return `exclusion:${preview.exclusion.request.uuid}:${preview.id}`;
+    }
+    if (!row) return `${mode}:empty`;
+    return `${mode}:${filter}:${row.key}`;
+   };
+
    /** @param {AnyDisplayRow | undefined} row */
-   const showDetail=row=>{detail.replaceChildren();
+   const populateDetail = row => {detail.replaceChildren();
     if(mode==='preview' && view)renderDecisionPreview({preview,detail,view,t,node});
     if(mode==='preview' && preview?.exclusion) {
       const change=preview.exclusion,section=node('section',null,'ts-risk ts-exclusion-preview');
@@ -200,10 +231,21 @@ export function reviewWindowClass() {
     if(mode==='preview'&&['adjusted','removed'].includes(reviewRow.change)){detail.append(node('h3',t('UI.Before')));for(const old of reviewRow.previous){const section=node('section');section.append(node('p',t('UI.Members',{count:old.members.length})));for(const id of old.members)section.append(member(id));detail.append(section);}detail.append(node('h3',t('UI.After')));}
     if(reviewRow.change==='removed')detail.append(node('p',t('UI.Dissolved')));else for(const id of reviewRow.members)detail.append(member(id));
    };
-   /** @type {RenderModelCache | null} */
-   let renderCache = null;
-   /** @type {{ model: RenderModelCache; filter: string; query: string; reasonValue: string; visible: AnyDisplayRow[] } | null} */
-   let visibleCache = null;
+
+   /** @param {AnyDisplayRow | undefined} row */
+   const showDetail = row => {
+    const nextDetailKey = detailKeyFor(row);
+    const prevDetailScrollTop = nextDetailKey && nextDetailKey === renderedDetailKey ? readScrollTop(detail) : 0;
+    populateDetail(row);
+    writeScrollTop(detail, prevDetailScrollTop);
+    renderedDetailKey = nextDetailKey;
+   };
+
+   const syncRowSelection = () => {
+    for (const [key, btn] of renderedRowByKey) {
+     btn.setAttribute('aria-pressed', String(selected === key));
+    }
+   };
    /**
     * @param {boolean} isPreview
     * @param {CatalogReadResult} currentView
@@ -244,17 +286,22 @@ export function reviewWindowClass() {
     const status=catalog.getStatus();
     message.textContent=preview?.retained?t('UI.Retained',{count:preview.retained}):status.canPublish?'':t(`Error.${status.publishReason}`);
     const focusedRow=document.activeElement?.getAttribute?.('data-row-key');
-    list.replaceChildren();if(!view){detail.replaceChildren();summary.textContent='';prev.disabled=next.disabled=true;refreshActions();return;}
+    if(!view){
+      renderedRowByKey.clear();currentSliceByKey.clear();renderedListModel=null;renderedListSig='';renderedListContext='';renderedDetailKey=null;
+      list.replaceChildren();detail.replaceChildren();summary.textContent='';prev.disabled=next.disabled=true;refreshActions();return;
+    }
     const activeView=view;
     const model=getModel(isPreview, activeView);
     const rows=model.rows;
     let contextMissing=false;
+    /** @type {string | null} */
+    let locatedKey=null;
     if(locateUuid) {
       const targetUuid=locateUuid;
       const target=rows.find(row=>row.members.includes(targetUuid));
       if(target) {
         filter=target.independent?(target.reason==='excluded'?'excluded':'independent'):'all';
-        search.value='';reason.value='';selected=target.key;
+        search.value='';reason.value='';selected=target.key;locatedKey=target.key;
         page=Math.floor(filterReviewRows(rows,activeView,filter).findIndex(row=>row.key===target.key)/50);
         error.textContent='';
       } else {contextMissing=true;error.textContent=t('Exclusion.ContextUnavailable');}
@@ -288,22 +335,46 @@ export function reviewWindowClass() {
     for(const [key,b]of filterButtons){b.hidden=!isPreview&&['changes','added','adjusted','removed'].includes(key);b.setAttribute('aria-pressed',String(filter===key));b.textContent=`${t('UI.Filter.'+key)} · ${model.counts[key]}`;}
     page=Math.max(0,Math.min(page,Math.ceil(visible.length/50)-1));const slice=visible.slice(page*50,page*50+50);
     if(!slice.some(r=>r.key===selected)){selected=contextMissing?undefined:slice[0]?.key;pairOffset=0;}
-    for(const row of slice){
-      const b=button('UI.Select',()=>{selected=row.key;pairOffset=0;render();});b.className='ts-row';b.setAttribute('data-row-key',row.key);b.setAttribute('aria-pressed',String(selected===row.key));b.title=row.name;
-      if('nameReview' in row && row.nameReview){
-        const nameRow = row;
-        const countText = t('Names.SetSummary',{entries:nameRow.entryCount,groups:nameRow.groupCount});
-        b.replaceChildren(node('strong',nameRow.name),node('span',[nameRow.rules,countText,''].filter(Boolean).join(' · ')));
-        const clues=[...nameRow.differences.map(field=>t('Names.Field.'+field)),...nameRow.warnings.map(code=>t('Grouping.Review.'+code))].join(' · ');
-        if(clues){const note=node('span',t('Names.Clues',{clues}));note.title=note.textContent;b.append(note);}
-      } else {
-        const countText = t('UI.Members',{count:row.members.length});
-        const changeText = isPreview && 'change' in row ? t('UI.Change.'+row.change) : ('risk' in row && row.risk ? '⚠' : '');
-        b.replaceChildren(node('strong',row.name),node('span',[row.rules,countText,changeText].filter(Boolean).join(' · ')));
+    currentSliceByKey=new Map(slice.map(r=>[r.key,r]));
+    const listContext=JSON.stringify([isPreview,filter,query,reasonValue,page]);
+    const listSig=JSON.stringify([listContext,slice.map(r=>r.key)]);
+    const canReuseList=filter!=='decisions'&&slice.length>0&&renderedListModel===model&&renderedListSig===listSig&&renderedRowByKey.size===slice.length;
+    if(canReuseList){
+      syncRowSelection();
+    } else {
+      const prevListScrollTop=listContext===renderedListContext?readScrollTop(list):0;
+      list.replaceChildren();
+      renderedRowByKey.clear();
+      for(const row of slice){
+        const b=node('button');b.type='button';b.className='ts-row';b.setAttribute('data-row-key',row.key);b.setAttribute('aria-pressed',String(selected===row.key));b.title=row.name;
+        b.onclick=()=>{
+          if(busy||b.disabled)return;
+          if(selected===row.key)return;
+          selected=row.key;pairOffset=0;
+          syncRowSelection();
+          showDetail(currentSliceByKey.get(row.key));
+          refreshActions();
+        };
+        if('nameReview' in row && row.nameReview){
+          const nameRow = row;
+          const countText = t('Names.SetSummary',{entries:nameRow.entryCount,groups:nameRow.groupCount});
+          b.replaceChildren(node('strong',nameRow.name),node('span',[nameRow.rules,countText,''].filter(Boolean).join(' · ')));
+          const clues=[...nameRow.differences.map(field=>t('Names.Field.'+field)),...nameRow.warnings.map(code=>t('Grouping.Review.'+code))].join(' · ');
+          if(clues){const note=node('span',t('Names.Clues',{clues}));note.title=note.textContent;b.append(note);}
+        } else {
+          const countText = t('UI.Members',{count:row.members.length});
+          const changeText = isPreview && 'change' in row ? t('UI.Change.'+row.change) : ('risk' in row && row.risk ? '⚠' : '');
+          b.replaceChildren(node('strong',row.name),node('span',[row.rules,countText,changeText].filter(Boolean).join(' · ')));
+        }
+        renderedRowByKey.set(row.key,b);
+        list.append(b);
       }
-      list.append(b);if(focusedRow===row.key)b.focus();
+      if(!slice.length)list.append(node('p',t(!activeView.reviewed&&!isPreview&&filter==='all'&&!search.value?'UI.Empty':'UI.NoResults')));
+      writeScrollTop(list,prevListScrollTop);
+      if(focusedRow){renderedRowByKey.get(focusedRow)?.focus?.({preventScroll:true});}
+      renderedListModel=model;renderedListSig=listSig;renderedListContext=listContext;
     }
-    if(!slice.length)list.append(node('p',t(!activeView.reviewed&&!isPreview&&filter==='all'&&!search.value?'UI.Empty':'UI.NoResults')));
+    if(locatedKey){renderedRowByKey.get(locatedKey)?.scrollIntoView?.({block:'nearest'});}
     prev.disabled=page===0;next.disabled=(page+1)*50>=visible.length;pageLabel.textContent=`${page+1} / ${Math.max(1,Math.ceil(visible.length/50))}`;
     summary.textContent=filter==='decisions'?t('Names.DecisionCount',{count:decisionRows.length}):filter==='names'?t(isPreview?'Names.PreviewSummary':'Names.Summary',{sets:matchedNames.length,entries:new Set(matchedNames.flatMap(row=>row.members)).size}):isPreview&&preview?t('UI.Diff',preview.diff):t('UI.Revision',{revision:activeView.revision,groups:activeView.groups.size});
     showDetail(slice.find(r=>r.key===selected));refreshActions();
@@ -332,7 +403,7 @@ export function reviewWindowClass() {
   async _onRender(context, options) {
    await super._onRender(context, options);
    if(this.focusContext) {
-    /** @type {HTMLElement | null} */ (this.element.querySelector('.ts-row[aria-pressed=true]')??this.element.querySelector('input[type=search]'))?.focus();
+    /** @type {HTMLElement | null} */ (this.element.querySelector('.ts-row[aria-pressed=true]')??this.element.querySelector('input[type=search]'))?.focus?.({preventScroll:true});
     this.focusContext=false;
    }
   }
