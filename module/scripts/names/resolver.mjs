@@ -605,9 +605,54 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
       groupTargets,
       candidates: disambiguationCandidates,
       lookupNames: new Set(lookupNames),
-      existingAliases: Object.assign(Object.create(null), existingAliases)
+      existingAliases: Object.assign(Object.create(null), existingAliases),
+      targetsByFold
     }
   };
+}
+
+/**
+ * Resolve a document's explicit English original name against the provider's supported
+ * lookup names and existing alias overrides, failing closed on unsupported or conflicting targets.
+ * @param {import('../../../types/api-v1.d.ts').AliasDisambiguation} info
+ * @param {string} original
+ * @param {(target: string | null | undefined) => string | null} eligible
+ * @returns {string | null}
+ */
+function resolveOriginalTarget(info, original, eligible) {
+  const foldedOrig = fold(original);
+  /** @type {(string | null)[] | undefined} */
+  let rawTargets = info.targetsByFold instanceof Map ? info.targetsByFold.get(foldedOrig) : undefined;
+  if (rawTargets === undefined && !(info.targetsByFold instanceof Map)) {
+    /** @type {(string | null)[]} */
+    const scanned = [];
+    /** @type {Set<string>} */
+    const seenSpellings = new Set();
+    for (const name of info.lookupNames) {
+      if (!english(name) || fold(name) !== foldedOrig || seenSpellings.has(name)) continue;
+      seenSpellings.add(name);
+      const raw = Object.hasOwn(info.existingAliases, name) ? info.existingAliases[name] : name;
+      scanned.push(typeof raw === 'string' ? raw : null);
+    }
+    for (const name in info.existingAliases) {
+      if (!Object.hasOwn(info.existingAliases, name) || !english(name) || fold(name) !== foldedOrig || seenSpellings.has(name)) continue;
+      seenSpellings.add(name);
+      const raw = info.existingAliases[name];
+      scanned.push(typeof raw === 'string' ? raw : null);
+    }
+    if (scanned.length) rawTargets = scanned;
+  }
+  if (!rawTargets?.length) {
+    if (Object.hasOwn(info.existingAliases, original)) {
+      const raw = info.existingAliases[original];
+      return typeof raw === 'string' ? eligible(raw) : null;
+    }
+    return null;
+  }
+  /** @type {Set<string | null>} */
+  const unique = new Set(rawTargets);
+  if (unique.size !== 1 || unique.has(null)) return null;
+  return eligible(unique.values().next().value);
 }
 
 /**
@@ -617,12 +662,19 @@ export function planAliases({pairs, lookupNames, existingAliases = {}, groups = 
  */
 export function resolveItemAlias(plan, item) {
   if (!plan || !item || typeof item.name !== 'string') return null;
-  if (plan.aliases?.has(item.name)) return plan.aliases.get(item.name) ?? null;
   const info = plan.disambiguation;
-  if (!info || !han.test(item.name)) return null;
+  if (!info || !han.test(item.name)) return plan.aliases?.get(item.name) ?? null;
   if (Object.hasOwn(info.existingAliases, item.name) || info.lookupNames.has(item.name)) return null;
   /** @param {string | null | undefined} target */
   const eligible = target => typeof target === 'string' && info.lookupNames.has(target) ? target : null;
+
+  const explicitOriginals = [item.flags?.babele?.originalName, item.flags?.neptunium?.englishName, item.originalName].filter(english);
+  if (explicitOriginals.length > 0) {
+    if (new Set(explicitOriginals.map(fold)).size > 1) return null;
+    return resolveOriginalTarget(info, explicitOriginals[0], eligible);
+  }
+
+  if (plan.aliases?.has(item.name)) return plan.aliases.get(item.name) ?? null;
 
   for (const raw of [item.uuid, item._stats?.compendiumSource]) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
@@ -634,13 +686,6 @@ export function resolveItemAlias(plan, item) {
   const candidates = info.candidates.get(item.name) ?? (parts ? info.candidates.get(parts.chinese) : null);
   const known = [...(candidates ?? [])].filter(/** @returns {name is string} */ name => typeof name === 'string');
   if (!known.length) return null;
-
-  const original = [item.flags?.babele?.originalName, item.flags?.neptunium?.englishName, item.originalName].find(english);
-  if (original) {
-    const matches = known.filter(name => fold(name) === fold(original)
-      || Object.entries(info.existingAliases).some(([alias, target]) => target === name && fold(alias) === fold(original)));
-    return matches.length === 1 ? eligible(matches[0]) : null;
-  }
 
   const id = validIdentifier(item.system?.identifier);
   if (id) {

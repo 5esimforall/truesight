@@ -680,6 +680,7 @@ export interface PackIndexLike {
 export interface PackLike {
   visible: boolean;
   documentName: string;
+  metadata?: SourcePackLike['metadata'];
   index?: PackIndexLike | null;
   getIndex?(options: { fields: string[] }): Promise<PackIndexLike>;
 }
@@ -804,6 +805,7 @@ export interface AliasDisambiguation {
   candidates: Map<string, Set<string | null>>;
   lookupNames: Set<string>;
   existingAliases: Record<string, unknown>;
+  targetsByFold?: Map<string, (string | null)[]>;
 }
 
 export interface AliasPlan {

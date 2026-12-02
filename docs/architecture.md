@@ -39,11 +39,11 @@ flowchart TD
 
 基座在 Foundry `init` 发布 `apiVersion: 1`，分为 `catalog`、`names`、`sources` 三个命名空间。目录与审核 API 见 [Truesight 说明](../module/README.md)。以下函数位于 `api.names`，其 `apiVersion` 也为 1。该版本是接口版本，不是插件发行版本。适配层只接受指定的接口版本，不支持时保留原查找。
 
-- `loadCorpus({fields})`：使用当前 Foundry 客户端读取快照；`readCorpus(...)` 是可注入数据源的同一加载过程，用于测试。同一客户端、权限与证据修订下合并字段需求并复用元数据；每批并发读取至多八个合集，失败时等待本批请求结束才允许下一轮。返回仅含所需字段的独立副本，不在适配器之间复用可变计划。
+- `loadCorpus({fields})`：使用当前 Foundry 客户端读取快照；`readCorpus(...)` 是可注入数据源的同一加载过程，用于测试。同一客户端、权限与证据修订下合并字段需求并复用元数据；每批并发读取至多八个合集，失败时等待本批请求结束才允许下一轮。带有 `metadata.flags.truesight.delivery === "fallback"` 的按需虚拟合集仍参与目录聚类与对比，但会被名称语料读取跳过（`delivery: "cold"` 与普通已安装合集继续保留）。返回仅含所需字段的独立副本，不在适配器之间复用可变计划。
 - `collectNamePairs(...)`：归一译表名称对，保留来源及可确认的类型、规则代际。ID 键使用本次快照恢复原名；缺少上下文的证据保持未限定，不凭显示名猜代际。
 - `itemGroups(...)`：仅消费聚类层返回的有效审核成员关系，记录普通名称证据；适配层可传入额外证据提取函数。目录不可用或形状不符时失败，不创建替代分组。
 - `planAliases({pairs, lookupNames, existingAliases, groups, scope})`：纯计算，返回 `{aliases: Map, report, disambiguation}`；不修改参数、名称表或文档。
-- `resolveItemAlias(plan, item)`：在全局名称冲突时，按已审核同源组／`_stats.compendiumSource`、条目自身的英文原名字段（`flags.babele.originalName`／`flags.neptunium.englishName`／`originalName`）、`system.identifier` 与完整双语名顺序消歧；任一步骤命中明确英文原名但不受当前提供方支持时直接止步，不降级猜测。
+- `resolveItemAlias(plan, item)`：单条解析按以下顺序裁决——（1）`item.name` 已命中 `existingAliases` 或 `lookupNames` 时保留原查找并返回 `null`；（2）条目自带权威英文原名（`flags.babele.originalName`、`flags.neptunium.englishName`、`originalName`）作为直接证据，若存在互相矛盾的原名则安全失败并返回 `null`，否则无需经过冲突桶、直接按提供方目录（`targetsByFold`）核对返回并优先于显示名映射，目标不受支持时立即止步；（3）无歧义 `plan.aliases`；（4）已审核同源组 `groupTargets`；（5）冲突域内依据 `system.identifier` 与完整双语名消歧，任一步骤命中明确英文原名但不受当前提供方支持时均不降级猜测。
 
 作用域由适配层指定。`scope: null` 要求所有同名键全局一致；指定 `{rules, type, types, category, excludeCategories, actorType}` 时，先排除已知不属于该作用域的证据、特性类别与所属角色类型（如 NPC 内嵌特性不混入玩家角色查找）。未限定证据仍参与歧义检查。共享字段 `lookupNames` 表示额外的已确认查找名，不替代系统的 `system.identifier` 或提供方自己的标识。
 
@@ -100,7 +100,7 @@ flowchart LR
 
 目录按索引对象和元数据代次复用全量搜索结果，并在非归属宿主（`class`／`subclass`／`race`／`background`）的少量单条文档变更时对 `metadataCache` 做增量重算，保留未变动条目的归一化与来源缓存；每次读取仍过滤当前权限，权限投影变化会换掉归一化缓存。来源修订重建来源上下文；审核修订只重建成员投影。名称层成员查询使用轻量的内部成员投影，避免全量深拷贝公开 DTO。预览与读取共享归一化元数据，但计算使用独立记录，不能改写缓存。应用预览时强制读取新索引并校验证据。
 
-名称快照按当前客户端、世界、用户、角色、语言、译表启用情况、可见合集和世界条目以及证据修订缓存（`visibleLocalItems` 仅记录含中文名称的可见世界物品与有观察权限的玩家角色物品，跳过怪物等非玩家角色，不随纯展示刷新失效）；字段集合按各消费者需求合并。本地世界或角色条目的增删改名不改变 `packs` 修订，从而复用已读取的合集索引与译表快照，仅重新读取可见本地条目。返回的 `isCurrent()` 可在异步发布前检查证据与权限是否仍有效，`isAccessCurrent()` 检查权限与可见合集是否仍有效。审核关系由 `catalogFor` 读取当前投影，不缓存提供方计划。Babele 的批量就绪、数据加载及重初始化事件使名称证据及合集快照失效，不监听逐条翻译钩子。
+名称快照按当前客户端、世界、用户、角色、语言、译表启用情况、可见合集和世界条目以及证据修订缓存（排除 `delivery: "fallback"` 按需虚拟合集，`delivery: "cold"` 与普通可见合集保留；`visibleLocalItems` 仅记录含中文名称的可见世界物品与有观察权限的玩家角色物品，跳过怪物等非玩家角色，不随纯展示刷新失效）；字段集合按各消费者需求合并。本地世界或角色条目的增删改名不改变 `packs` 修订，从而复用已读取的合集索引与译表快照，仅重新读取可见本地条目。返回的 `isCurrent()` 可在异步发布前检查证据与权限是否仍有效，`isAccessCurrent()` 检查权限与可见合集是否仍有效。审核关系由 `catalogFor` 读取当前投影，不缓存提供方计划。Babele 的批量就绪、数据加载及重初始化事件使名称证据及合集快照失效，不监听逐条翻译钩子。
 
 `names.createRefreshQueue({invalidate, build})` 为每个消费者维护一个运行任务和一个最新请求。`request(options)` 先回调 `invalidate(options)`（权限撤回等需要立即清场的场景传入 `{retract: true}`，普通本地条目变更保留旧计划直到新快照原子替换），在下一微任务或可选防抖计时器（`delay`）后开始构建；传入 `idle: true` 且运行环境提供 `requestIdleCallback` 时，防抖到期后进一步调度至浏览器空闲时段（可通过 `idleTimeout` 设置上限，默认 1500ms）再开始构建。`build(isCurrent, options)` 发布前检查令牌，`stop()` 作废在途结果、计时器、空闲回调与排队请求。旧构建失败不阻断较新的请求。调用方自行保留其提供方作用域、报告和可变计划。
 

@@ -51,6 +51,8 @@ function rowActorType(row) {
 const HAN = /\p{Script=Han}/u;
 const BASE_METADATA_FIELDS = ['_id', 'uuid', 'name', 'type', 'originalName'];
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
+/** @param {PackLike | null | undefined} pack */
+const isFallbackPack = pack => pack?.metadata?.flags?.truesight?.delivery === 'fallback';
 
 /**
  * @param {readonly string[]} fields
@@ -160,7 +162,7 @@ async function readPackIndexes(packs, fields = []) {
   const visible = [];
   for (let i = 0; i < entries.length; i++) {
     const [, pack] = entries[i];
-    if (pack.visible && pack.documentName === 'Item') visible.push(entries[i]);
+    if (pack.visible && pack.documentName === 'Item' && !isFallbackPack(pack)) visible.push(entries[i]);
   }
   const requested = [...new Set([...GROUP_FIELDS, 'flags.babele.originalName', 'flags.neptunium.englishName', ...fields])];
   const compiled = compileFieldPaths(requested);
@@ -191,6 +193,7 @@ async function readPackIndexes(packs, fields = []) {
   const sources = new Map();
   for (let i = 0; i < entries.length; i++) {
     const [id, pack] = entries[i];
+    if (isFallbackPack(pack)) continue;
     sources.set(id, {visible: pack.visible, documentName: pack.documentName, index: indexes.get(id)});
   }
   /** @type {string[]} */
@@ -212,7 +215,10 @@ export async function readCorpus({packs, loadTitleIndex, loadGrouping, localItem
   }
   const {indexes, sources, visibleIds, compiled} = await readPackIndexes(packs, fields);
   const titleIndex = await loadTitleIndex();
-  if (visibleIds.some(id => !packs.get(id)?.visible)) throw Object.assign(new Error('Permissions changed while reading indexes'), {source: 'truesight'});
+  if (visibleIds.some(id => {
+    const live = packs.get(id);
+    return !live?.visible || isFallbackPack(live);
+  })) throw Object.assign(new Error('Permissions changed while reading indexes'), {source: 'truesight'});
   const localOut = [];
   for (const row of localItems) localOut.push(metadata(row, compiled));
   return {indexes, sources, titleIndex, catalogFor, localItems: localOut};
@@ -311,7 +317,10 @@ function packEntriesSummary(game) {
   const out = [];
   const packs = resolveClientPacks(game);
   if (!packs) return out;
-  for (const [id, pack] of packs.entries()) out.push([id, pack.visible, pack.documentName]);
+  for (const [id, pack] of packs.entries()) {
+    if (isFallbackPack(pack)) continue;
+    out.push([id, pack.visible, pack.documentName]);
+  }
   return out;
 }
 /** @param {CorpusGameClient} game */
@@ -426,8 +435,11 @@ export function loadCorpus(options = {}) {
           if (titleSnapshotKey(client) === nextTitleKey) cachedTitles = {key: nextTitleKey, data: titleIndex};
         }
         const livePacks = resolveClientPacks(client);
-        if (packData.visibleIds.some(id => livePacks.get(id)?.visible !== true)
-          || [...livePacks.entries()].some(([id, pack]) => pack.visible && pack.documentName === 'Item' && !packData.indexes.has(id))) {
+        if (packData.visibleIds.some(id => {
+          const live = livePacks.get(id);
+          return live?.visible !== true || isFallbackPack(live);
+        })
+          || [...livePacks.entries()].some(([id, pack]) => pack.visible && pack.documentName === 'Item' && !isFallbackPack(pack) && !packData.indexes.has(id))) {
           throw Object.assign(new Error('Permissions changed while reading indexes'), {source: 'truesight'});
         }
         const localOut = [];

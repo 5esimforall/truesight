@@ -1143,6 +1143,10 @@ test('catalog propagates pack delivery tier tags without altering grouping finge
       flags: delivery !== undefined ? {truesight: {delivery}} : {},
     },
     index: new Map([[entry._id, entry]]),
+    async getIndex() {
+      if (delivery === 'fallback') throw new Error('fallback pack should not be indexed by names.loadCorpus');
+      return new Map([[entry._id, entry]]);
+    },
   }];
 
   const coldItem = makeEntry('c1', 'cold.spells', {'chris-premades': {info: {identifier: 'example-spell'}}});
@@ -1181,4 +1185,11 @@ test('catalog propagates pack delivery tier tags without altering grouping finge
   assert.ok(hotFp);
   assert.equal(described.get(coldUuid)?.fingerprint, hotFp);
   assert.equal(described.get(fallbackUuid)?.fingerprint, hotFp);
+
+  // names.loadCorpus includes cold and invalid-delivery packs while isolating fallback packs
+  const corpus = await core.loadCorpus();
+  assert.equal(corpus.indexes.has('cold.spells'), true);
+  assert.equal(corpus.indexes.has('invalid.spells'), true);
+  assert.equal(corpus.indexes.has('fallback.spells'), false);
+  assert.equal(corpus.sources.has('fallback.spells'), false);
 });

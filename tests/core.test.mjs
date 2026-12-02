@@ -333,3 +333,128 @@ test('readCorpus and itemGroups extract flags.neptunium.englishName from pure-Ch
   assert.equal(plan.aliases.get('火球术'), 'Fireball');
   assert.equal(plan.aliases.has('自创秘术'), false);
 });
+
+test('resolveItemAlias resolves authoritative document originalName directly and overrides conflicting plan aliases while failing closed', () => {
+  const pairs = [
+    {translatedName: '火球术', englishName: 'Fireball', source: 'phb#Fireball'},
+    {translatedName: '旧译名', englishName: 'Legacy Spell', source: 'phb#Legacy Spell'}
+  ];
+  const lookupNames = new Set(['Fireball', 'Legacy Spell', 'Misty Step', 'Lay On Hands']);
+  const existingAliases = {
+    'Fire Bolt': 'Fire Bolt',
+    'Lay on Hands': 'Lay On Hands',
+    'Blocked Alias': null,
+    '既有别名': 'Fireball'
+  };
+  const plan = core.planAliases({pairs, lookupNames, existingAliases});
+  assert.equal(plan.aliases.get('旧译名'), 'Legacy Spell');
+  assert.equal(plan.aliases.has('未收录译名'), false);
+
+  // 1. Direct resolution even when item display name is absent from both plan.aliases and conflict candidates
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '未收录译名', flags: {neptunium: {englishName: 'Misty Step'}}
+  }), 'Misty Step');
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '未收录译名', flags: {babele: {originalName: '  lay   on   hands  '}}
+  }), 'Lay On Hands');
+
+  // 2. Fallback scan when a caller supplies a partial plan without targetsByFold
+  const legacyPlan = {
+    ...plan,
+    disambiguation: {
+      identifiers: plan.disambiguation.identifiers,
+      groupTargets: plan.disambiguation.groupTargets,
+      candidates: plan.disambiguation.candidates,
+      lookupNames: plan.disambiguation.lookupNames,
+      existingAliases: plan.disambiguation.existingAliases
+    }
+  };
+  assert.equal(core.resolveItemAlias(legacyPlan, {
+    name: '未收录译名', flags: {neptunium: {englishName: 'lay on hands'}}
+  }), 'Lay On Hands');
+
+  // 3. Explicit document originalName overrides conflicting plan.aliases and fails closed when unsupported
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '旧译名', flags: {neptunium: {englishName: 'Misty Step'}}
+  }), 'Misty Step');
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '旧译名', flags: {neptunium: {englishName: 'Unsupported Homebrew'}}
+  }), null);
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '旧译名', flags: {babele: {originalName: 'Blocked Alias'}}
+  }), null);
+
+  // 4. Contradictory explicit original names fail closed
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '火球术',
+    flags: {babele: {originalName: 'Fireball'}, neptunium: {englishName: 'Misty Step'}}
+  }), null);
+
+  // 5. Existing aliases, native names, and zh-only null provenance keep intended boundaries
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '既有别名', flags: {neptunium: {englishName: 'Misty Step'}}
+  }), null);
+  assert.equal(core.resolveItemAlias(plan, {
+    name: 'Misty Step', flags: {neptunium: {englishName: 'Fireball'}}
+  }), null);
+  assert.equal(core.resolveItemAlias(plan, {
+    name: '旧译名', flags: {neptunium: {englishName: null}}
+  }), 'Legacy Spell');
+});
+
+test('readCorpus includes cold packs and excludes delivery fallback packs from alias corpus and conflicts', async () => {
+  const officialRow = {
+    _id: 'off1', name: '迷踪步', type: 'spell',
+    flags: {babele: {originalName: 'Misty Step'}},
+    system: {identifier: 'misty-step', level: 2, school: 'con', source: {rules: '2014'}}
+  };
+  const coldRow = {
+    _id: 'cold1', name: '火球术', type: 'spell',
+    flags: {babele: {originalName: 'Fireball'}},
+    system: {identifier: 'fireball', level: 3, school: 'evo', source: {rules: '2014'}}
+  };
+  const fallbackRow = {
+    _id: 'fb1', name: '迷踪步', type: 'spell',
+    flags: {babele: {originalName: 'Third Party Step'}, neptunium: {englishName: 'Third Party Step'}},
+    system: {identifier: 'third-party-step', level: 2, school: 'con', source: {rules: 'unknown'}}
+  };
+  const packs = new FoundryCollection([
+    ['official.spells', {
+      visible: true, documentName: 'Item',
+      async getIndex() { return new Map([[officialRow._id, officialRow]]); }
+    }],
+    ['cold.spells', {
+      visible: true, documentName: 'Item',
+      metadata: {flags: {truesight: {delivery: 'cold'}}},
+      async getIndex() { return new Map([[coldRow._id, coldRow]]); }
+    }],
+    ['neptunium.spells', {
+      visible: true, documentName: 'Item',
+      metadata: {flags: {truesight: {delivery: 'fallback'}}},
+      async getIndex() { throw new Error('fallback pack must not be read by names corpus'); }
+    }]
+  ]);
+  const corpus = await core.readCorpus({
+    packs,
+    loadTitleIndex: async () => ({
+      ...Object.fromEntries(BASE_ITEM_PACKS.map(id => [id, {titles: {}}])),
+      'official.spells': {titles: {'Misty Step': '迷踪步'}},
+      'neptunium.spells': {titles: {'Third Party Step': '迷踪步'}}
+    }),
+    loadGrouping: async () => items => new Map(items.map(it => [it.uuid, {key: null, rules: it.system?.source?.rules ?? null}]))
+  });
+  assert.equal(corpus.indexes.has('official.spells'), true);
+  assert.equal(corpus.indexes.has('cold.spells'), true);
+  assert.equal(corpus.indexes.has('neptunium.spells'), false);
+  assert.equal(corpus.sources.has('neptunium.spells'), false);
+
+  const lookupNames = new Set(['Misty Step', 'Fireball', 'Third Party Step']);
+  const pairs = core.collectNamePairs(corpus.sources, corpus.titleIndex, lookupNames);
+  const groups = core.itemGroups(corpus.indexes, corpus.catalogFor, corpus.localItems);
+  const plan = core.planAliases({pairs, lookupNames, groups});
+  assert.equal(plan.aliases.get('迷踪步'), 'Misty Step');
+  assert.equal(plan.aliases.get('火球术'), 'Fireball');
+  assert.equal(plan.report.clusterErrors.length, 0);
+  // Fallback item in corpus would have created a conflict; excluding fallback preserves clean aliases
+  assert.equal(fallbackRow.name, '迷踪步');
+});
