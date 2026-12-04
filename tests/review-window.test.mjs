@@ -317,3 +317,24 @@ test('ReviewWindow preserves list and detail scroll positions on row selection a
  searchInput.oninput();
  assert.equal(list.scrollTop, 0);
 });
+
+test('automatic matches are read-only in recalculation and opt-in name comparisons expose only Different', async t=>{
+ const {rows,environment}=groupingFixture();rows.splice(2);
+ rows[1].item.package='srd.spells'; rows[1].item.uuid='Compendium.srd.spells.Item.srd';
+ const s=new CatalogService({index:()=>({results:rows}),environment:()=>environment,load:()=>null,save:async()=>{}});
+ uiFixture(t,s);
+ const root=await new (reviewWindowClass())()._renderHTML();
+ assert.ok(descendants(root).some(n=>n.textContent==='TRUESIGHT.Grouping.Reason.deterministic'));
+ await findButton(root,'UI.Recalculate').onclick();
+ assert.equal(findButton(root,'UI.Apply').disabled,true);
+ assert.equal(descendants(root).some(n=>n.className==='ts-row'),false);
+ await findButton(root,'UI.Discard').onclick(); await findButton(root,'UI.Filter.names').onclick();
+ assert.equal(descendants(root).some(n=>n.className==='ts-name-pair'),false);
+ const label=descendants(root).find(n=>n.tag==='label' && n.children.some(c=>c.textContent==='TRUESIGHT.Names.IncludeDeterministic'));
+ label.children[0].checked=true;label.children[0].onchange();
+ assert.equal(findButton(root,'Names.Same'),undefined);
+ const reason=descendants(root).find(n=>n.tag==='textarea');reason.value='Checked a mislabelled reprint';reason.oninput();
+ await findButton(root,'Names.Different').onclick();assert.equal(s.read().groups.size,1);
+ await findButton(root,'UI.Apply').onclick();assert.equal(s.read().groups.size,0);
+ await findButton(root,'Grouping.Undo').onclick();assert.equal(s.read().groups.size,1);
+});

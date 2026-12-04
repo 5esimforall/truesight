@@ -120,7 +120,7 @@ test('non-character actors and their non-class embedded items do not emit names'
     assert.deepEqual(classify('updateItem', {name: '新名称'}, item), []);
     assert.deepEqual(classify('createItem', undefined, item, {embeddedIndexing: true}), ['identity']);
     assert.deepEqual(classify('deleteItem', undefined, item, {embeddedIndexing: true}), ['identity']);
-    assert.deepEqual(classify('updateItem', {name: '新名称'}, item, {embeddedIndexing: true}), ['display']);
+    assert.deepEqual(classify('updateItem', {name: '新名称'}, item, {embeddedIndexing: true}), ['identity', 'display']);
   }
 
   const classOnNpc = {id: 'c1', uuid: 'Actor.m1.Item.c1', name: 'Fighter', type: 'class', parent: monster};

@@ -114,6 +114,7 @@ export interface DescribedEntry {
   nameEvidence: NameEvidenceItem[] | null;
   _indexed: Record<string, any>;
   _originalName: string;
+  englishKey: string;
   _suppliedName: boolean;
   documentType: string;
   sourceConflict: boolean;

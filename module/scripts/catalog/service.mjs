@@ -4,7 +4,7 @@ import {prepareSourceEnvironment} from './source-resolution.mjs';
 import {emptyReview, readReview, encodeReview, mergeReviewSnapshot, clonePlain, cloneSnapshot, snapshotsEqual, reviewStatesEqual} from './state.mjs';
 import {buildNameSets, nameSetPairs, decisionEvidence, decisionCurrent, comparePair, compareRelationship, applyNameDecisions, comparisonFields, entryNameEvidence} from './name-review.mjs';
 import {readRuleEvidence} from './rule-evidence.mjs';
-import {ALL_CHANGES, affects} from '../changes.mjs';
+import {INDEX_CHANGES, affects} from '../changes.mjs';
 
 /**
  * @typedef {import('../../../types/api-v1.d.ts').CanonicalUuidInput} CanonicalUuidInput
@@ -310,11 +310,11 @@ export class CatalogService {
     this.failure = null;
     /** @type {string | undefined} */
     this.rejectedReview = undefined;
-    /** @type {{ key: unknown; sources: number; environment: CatalogPreparedEnvironment; owners: OwnerRegistry; described: Map<string, DescribedEntry> } | null} */
+    /** @type {{ key: unknown; index: number; sources: number; environment: CatalogPreparedEnvironment; owners: OwnerRegistry; described: Map<string, DescribedEntry> } | null} */
     this.metadataCache = null;
     /** @type {{ revision: number; data: ReturnType<typeof buildDescribedGroupingCatalog> } | null} */
     this.currentCache = null;
-    /** @type {{ described: Map<string, DescribedEntry>; snapshot: ReviewSnapshot | null; generation: number; previewId: string | null | undefined; keys: Map<string, DescribedEntry>; decisions: ReviewDecision[]; sets: NameSetSummary[] } | null} */
+    /** @type {{ described: Map<string, DescribedEntry>; snapshot: ReviewSnapshot | null; generation: number; previewId: string | null | undefined; includeDeterministic: boolean; keys: Map<string, DescribedEntry>; decisions: ReviewDecision[]; sets: NameSetSummary[] } | null} */
     this.nameReviewCache = null;
     /** @type {{ changes: Set<ChangeDomain>; reason?: string; deferred?: boolean; indexChanged?: boolean } | null} */
     this.pendingChange = null;
@@ -455,40 +455,21 @@ export class CatalogService {
   /**
    * @param {string} [reason]
    * @param {readonly ChangeDomain[]} [changes]
-   * @param {{ defer?: boolean; packs?: boolean; index?: boolean; affectsNames?: boolean; incremental?: boolean }} [options]
+   * @param {{ defer?: boolean; packs?: boolean; index?: boolean; affectsNames?: boolean; namesAffectIdentity?: boolean; incremental?: boolean }} [options]
    */
-  invalidate(reason = 'index', changes = ALL_CHANGES, {defer = false, packs = true, index = true, affectsNames = true, incremental = false} = {}) {
+  invalidate(reason = 'index', changes = INDEX_CHANGES, {defer = false, packs = true, index = true, affectsNames = true, namesAffectIdentity = true, incremental = false} = {}) {
     if (this.disposed || !changes.length) return;
     /** @type {Set<ChangeDomain>} */
     const domains = new Set(changes);
-    // Names corroborate identity in risk previews, including candidates which
-    // have not yet joined any applied group. Ordinary renames keep previews.
-    if (index && domains.has('names')) {
-      let needsIdentity = false;
-      if (this.state.active) {
-        if (this.state.active.decisions.length > 0) needsIdentity = true;
-        else {
-          for (const key in this.state.active.groups) {
-            if (Object.hasOwn(this.state.active.groups, key) && this.state.active.groups[key].risk) {
-              needsIdentity = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!needsIdentity) {
-        for (const p of this.previews.values()) {
-          if (p.options.includeRisk || p.decision) { needsIdentity = true; break; }
-        }
-      }
-      if (needsIdentity) domains.add('identity');
-    }
-    if (domains.has('sources')) domains.add('identity');
+    // Names used to prove membership can change even with no world review.
+    // Field-classified hooks distinguish these from folder/provider metadata.
+    if (index && namesAffectIdentity && domains.has('names')) domains.add('identity');
+    if (domains.has('sources') || domains.has('access')) domains.add('identity');
     if (domains.has('access') || domains.has('review') || domains.has('sources') || (domains.has('identity') && affectsNames)) domains.add('names');
     this.generation++;
     for (const domain of /** @type {const} */ (['sources', 'access', 'review'])) if (changes.includes(domain)) this.revisions[domain]++;
     if (changes.includes('names') || (domains.has('names') && domains.has('identity') && affectsNames)) this.revisions.names++;
-    if (packs && ['identity', 'names', 'access', 'sources'].some(domain => domains.has(/** @type {ChangeDomain} */ (domain)))) this.revisions.packs++;
+    if (packs && changes.some(domain => ['identity', 'names', 'access', 'sources'].includes(domain))) this.revisions.packs++;
     const indexChanged = index && ['identity', 'names', 'access', 'display'].some(domain => changes.includes(/** @type {ChangeDomain} */ (domain)));
     if (indexChanged) {
       this.revisions.index++;
@@ -529,32 +510,32 @@ export class CatalogService {
   }
 
   /**
-   * @param {{ fresh?: boolean; withCatalog?: boolean }} [options]
+   * @param {{ fresh?: boolean }} [options]
    * @returns {{
    *   status: CatalogStatus & { ruleVersion: number; revision: number; generation: number };
    *   results: readonly CatalogSearchResult[];
    *   environment: CatalogPreparedEnvironment;
    *   described: Map<string, DescribedEntry>;
-   *   data: ReturnType<typeof buildDescribedGroupingCatalog> | null;
+   *   data: ReturnType<typeof buildDescribedGroupingCatalog>;
    * }}
    */
-  current({fresh = false, withCatalog = true} = {}) {
+  current({fresh = false} = {}) {
     const status = this.assertReadable();
     const index = this.index({fresh});
     const results = index.results ?? [];
     let metadata = this.metadataCache;
     // Injected sources without a revision are deliberately uncached. Runtime
     // revisions change on metadata, index replacement and visible projection.
-    if (!metadata || index.revision === undefined || metadata.key !== index.revision || metadata.sources !== this.revisions.sources) {
+    if (fresh || this.fullMetadataRequired || !metadata || index.revision === undefined || metadata.key !== index.revision || metadata.index !== this.revisions.index || metadata.sources !== this.revisions.sources) {
       if (!fresh && metadata && index.revision !== undefined && metadata.sources === this.revisions.sources
         && !this.fullMetadataRequired && !index.full && index.dirty instanceof Set) {
         const updated = updateDescribedGroupingIndex(metadata.described, metadata.owners, results, metadata.environment, index.dirty);
-        metadata = {key: index.revision, sources: this.revisions.sources, environment: updated.environment,
+        metadata = {key: index.revision, index: this.revisions.index, sources: this.revisions.sources, environment: updated.environment,
           owners: updated.owners, described: updated.entries};
       } else {
         const environment = /** @type {CatalogPreparedEnvironment} */ (prepareSourceEnvironment(this.environment()));
         const built = describeGroupingIndexWithOwners(results, environment);
-        metadata = {key: index.revision, sources: this.revisions.sources, environment: built.environment,
+        metadata = {key: index.revision, index: this.revisions.index, sources: this.revisions.sources, environment: built.environment,
           owners: built.owners, described: built.entries};
       }
       this.metadataCache = metadata;
@@ -562,15 +543,11 @@ export class CatalogService {
       this.currentCache = null;
     }
     const {environment, described} = metadata;
-    let data = null;
-    if (withCatalog) {
-      if (!this.currentCache || this.currentCache.revision !== this.state.revision) {
-        this.currentCache = {revision: this.state.revision,
-          data: buildDescribedGroupingCatalog(described, this.state.active, {excluded: this.state.excluded})};
-      }
-      data = this.currentCache.data;
+    if (!this.currentCache || this.currentCache.revision !== this.state.revision) {
+      this.currentCache = {revision: this.state.revision,
+        data: buildDescribedGroupingCatalog(described, this.state.active, {excluded: this.state.excluded})};
     }
-    return {status, results, environment, described, data};
+    return {status, results, environment, described, data: this.currentCache.data};
   }
 
   /**
@@ -579,20 +556,17 @@ export class CatalogService {
    */
   read(uuids) {
     const {status, data} = this.current();
-    if (!data) throw new CatalogError('not-ready');
     const wanted = uuids ? new Set(uuids.map(uuid => canonicalUuid(uuid))) : null;
     /** @type {Map<string, CatalogMemberEntry>} */
     const entries = new Map();
     /** @type {Map<string, CatalogGroupEntry>} */
     const groups = new Map();
-    const activeGroups = this.state.active?.groups;
-    const groupMemberIds = data.groupMemberIds;
     // Construct a public DTO, never return a Quick Insert item, document,
     // search-result wrapper or the underlying persisted snapshot.
     /** @param {DescribedEntry} entry */
     const addEntry = entry => {
       const key = entry.key;
-      const group = key && activeGroups ? activeGroups[key] : undefined;
+      const group = key ? data.groupRecords.get(key) : undefined;
       const names = entry.names;
       const tags = entry.tags;
       const img = entry.img !== undefined ? entry.img : (typeof entry.result.item.img === 'string' ? entry.result.item.img : null);
@@ -613,17 +587,8 @@ export class CatalogService {
           provider: entry.trace ? clonePlain(entry.trace) : null}
       });
       if (key && group && !groups.has(key)) {
-        let memberIds = groupMemberIds?.get(key);
-        if (memberIds) {
-          memberIds = memberIds.slice();
-        } else {
-          const members = data.groups.get(key) ?? [];
-          memberIds = new Array(members.length);
-          for (let i = 0; i < members.length; i++) memberIds[i] = members[i].uuid;
-        }
         groups.set(key, {
-          key, kind: entry.kind ?? 'document', rules: entry.rules, reason: group.reason,
-          risk: entry.risk, members: memberIds
+          key, kind: group.kind, rules: group.rules, reason: group.reason, risk: group.risk, members: group.members.slice()
         });
       }
     };
@@ -656,7 +621,6 @@ export class CatalogService {
    */
   readMembership(uuids) {
     const {status, data} = this.current();
-    if (!data) throw new CatalogError('not-ready');
     /** @type {Map<string, CatalogMembershipEntry>} */
     const entries = new Map();
     if (uuids) {
@@ -679,20 +643,20 @@ export class CatalogService {
 
   /**
    * @param {string | null | undefined} previewId
+   * @param {boolean} includeDeterministic
    */
-  nameReviewContext(previewId) {
+  nameReviewContext(previewId, includeDeterministic) {
     this.assertManager();
     const current=this.current();
     const preview=previewId==null?null:this.previews.get(previewId);
     if(previewId!=null&&(!preview||preview.revision!==this.state.revision))throw new CatalogError('preview-stale');
     const snapshot=preview?.snapshot??this.state.active;
     let cache=this.nameReviewCache;
-    if(!cache||cache.described!==current.described||cache.snapshot!==snapshot||cache.generation!==this.generation||cache.previewId!==previewId) {
+    if(!cache||cache.described!==current.described||cache.snapshot!==snapshot||cache.generation!==this.generation||cache.previewId!==previewId||cache.includeDeterministic!==includeDeterministic) {
       const data=preview?buildDescribedGroupingCatalog(current.described,snapshot,{excluded:preview.exclusion?.excluded??this.state.excluded}):current.data;
-      if(!data)throw new CatalogError('not-ready');
       const decisions = snapshot?.decisions ?? [];
-      cache={described:current.described,snapshot,generation:this.generation,previewId,keys:data.entries,decisions,
-        sets:buildNameSets(current.described,data.entries,decisions)};
+      cache={described:current.described,snapshot,generation:this.generation,previewId,includeDeterministic,keys:data.entries,decisions,
+        sets:buildNameSets(current.described,data.entries,decisions,{includeDeterministic})};
       this.nameReviewCache=cache;
     }
     return {...current,keys:cache.keys,decisions:cache.decisions,sets:cache.sets};
@@ -702,8 +666,8 @@ export class CatalogService {
    * @param {NameReviewOptions} [options]
    * @returns {NameReviewSummary}
    */
-  readNameReview({previewId}={}) {
-    const {sets}=this.nameReviewContext(previewId);
+  readNameReview({previewId,includeDeterministic=false}={}) {
+    const {sets}=this.nameReviewContext(previewId, includeDeterministic);
     const uniqueEntries = new Set();
     const copiedSets = new Array(sets.length);
     for (let i = 0; i < sets.length; i++) {
@@ -719,9 +683,9 @@ export class CatalogService {
    * @param {NameSetOptions} [options]
    * @returns {NameSetDetail}
    */
-  readNameSet(key,{previewId,offset=0,limit=25}={}) {
+  readNameSet(key,{previewId,includeDeterministic=false,offset=0,limit=25}={}) {
     if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)throw new CatalogError('invalid-options');
-    const {sets,described,keys,decisions}=this.nameReviewContext(previewId),set=sets.find(s=>s.key===key);
+    const {sets,described,keys,decisions}=this.nameReviewContext(previewId, includeDeterministic),set=sets.find(s=>s.key===key);
     if(!set)throw new CatalogError('name-set-unavailable');
     /** @type {NameSetDetail['evidence']} */
     const evidence = {};
@@ -794,16 +758,23 @@ export class CatalogService {
       ||!['same','different'].includes(request.kind)||typeof request.left!=='string'||typeof request.right!=='string'||request.left===request.right
       ||typeof request.reason!=='string'||!request.reason.trim()||request.reason.length>1000)throw new CatalogError('invalid-decision');
     const {described,data}=this.current({fresh});
-    if(!data)throw new CatalogError('not-ready');
     const left=described.get(request.left),right=described.get(request.right);
     if(!left||!right||!entryNameEvidence(left).some(a=>entryNameEvidence(right).some(b=>a.key===b.key)))throw new CatalogError('name-set-unavailable');
-    if(data.entries.get(left.uuid)?.key&&data.entries.get(left.uuid)?.key===data.entries.get(right.uuid)?.key)throw new CatalogError('already-grouped');
+    const a=data.entries.get(left.uuid), b=data.entries.get(right.uuid);
+    const withinGroup=Boolean(a?.key && a.key===b?.key);
+    if(withinGroup && (request.kind==='same' || (a?.effectiveReason!=='deterministic' && b?.effectiveReason!=='deterministic'))) {
+      throw new CatalogError('already-grouped');
+    }
     const decisions=(this.state.active?.decisions??[]).filter(d=>decisionCurrent(d,described));
     /** @param {string} id @returns {string[]} */
     const expand=id=>{
       const key=data.entries.get(id)?.key,group=key&&this.state.active?.groups[key];
-      if(group){if(group.members.some(uuid=>!described.has(uuid)||data.entries.get(uuid)?.key!==key))throw new CatalogError('incomplete-group');return [...group.members].sort();}
-      return [id];
+      if(group && group.members.some(uuid=>data.entries.get(uuid)?.key!==key))throw new CatalogError('incomplete-group');
+      if(!key) return [id];
+      // Inside one effective group split only the selected automatic links;
+      // keep the entire reviewed anchor together on its side of the decision.
+      if(withinGroup) return group && data.entries.get(id)?.effectiveReason!=='deterministic' ? [...group.members].sort() : [id];
+      return [...(data.groupRecords.get(key)?.members ?? [id])].sort();
     };
     /** @type {[string[], string[]]} */
     const sides=[expand(left.uuid),expand(right.uuid)];
@@ -821,16 +792,10 @@ export class CatalogService {
     const evidence=Object.fromEntries(members.map(id=>[id,decisionEvidence(/** @type {DescribedEntry} */ (described.get(id)))]));
     if(Object.values(evidence).some(value=>value.length>12000))throw new CatalogError('decision-size');
     /** @type {ReviewSnapshot} */
-    let snapshot;
-    if(this.state.active)snapshot=cloneSnapshot(this.state.active);
-    else {
-      snapshot=calculateDescribedGrouping(described,{excluded:this.state.excluded});snapshot.groups=Object.create(null);
-      for(const uuid in snapshot.records){
-        if(!Object.hasOwn(snapshot.records,uuid))continue;
-        const record=snapshot.records[uuid];
-        record.key=null;record.reason=record.warning??'awaiting-review';
-      }
-    }
+    const snapshot = this.state.active ? cloneSnapshot(this.state.active) : {
+      version:1, ruleVersion:GROUP_RULE_VERSION, createdAt:Date.now(), includeRisk:false,
+      groups:Object.create(null), records:Object.create(null), decisions:[]
+    };
     for(const id of members){const entry=/** @type {DescribedEntry} */ (described.get(id));if(!snapshot.records[id])snapshot.records[id]={fingerprint:entry.fingerprint,nameFingerprint:null,key:null,warning:entry.warning,reason:entry.warning??'awaiting-review'};}
     // Preserve unobserved decisions, replace only the exact pair or same-group
     // decisions wholly absorbed by this explicitly previewed merge.
@@ -876,13 +841,37 @@ export class CatalogService {
    * @returns {ReviewSnapshot}
    */
   makeSnapshot({includeRisk = false} = {}, {fresh = false} = {}) {
-    const {described} = this.current({fresh, withCatalog: false});
+    const {described, data} = this.current({fresh});
     const snapshot = mergeReviewSnapshot(
       this.state.active,
       calculateDescribedGrouping(described, {excluded: this.state.excluded}, {includeRisk}),
       {mutateCalculated: true}
     );
-    return applyNameDecisions(snapshot, described, this.state.active?.decisions ?? [], this.state.excluded);
+    applyNameDecisions(snapshot, described, this.state.active?.decisions ?? [], this.state.excluded);
+    // Recalculation may propose a genuinely broader relationship (e.g. a
+    // reprint). Do not promote already-proved links merely for pressing Apply.
+    const referenced = new Set(snapshot.decisions.flatMap(d => d.members));
+    for (const [key, group] of Object.entries(snapshot.groups)) {
+      const currentKey = data.entries.get(group.members[0])?.key;
+      if (!currentKey || group.reason==='reviewed-name'
+        || !group.members.every(id => data.entries.get(id)?.key===currentKey)) continue;
+      const members = group.members, reviewed = members.filter(id => data.entries.get(id)?.effectiveReason!=='deterministic');
+      if (reviewed.length===members.length) continue;
+      if (reviewed.length >= 2) group.members = reviewed;
+      else delete snapshot.groups[key];
+      for (const id of members) {
+        const record = snapshot.records[id];
+        if (record?.key===key && (reviewed.length<2 || data.entries.get(id)?.effectiveReason==='deterministic')) {
+          record.key=null; record.reason='awaiting-review';
+        }
+      }
+    }
+    for (const [id, entry] of data.entries) {
+      if (entry.effectiveReason==='deterministic' && snapshot.records[id]?.key===null && !referenced.has(id)) {
+        delete snapshot.records[id];
+      }
+    }
+    return snapshot;
   }
 
   /**
@@ -912,7 +901,6 @@ export class CatalogService {
     }
     const uuid = canonicalUuid(request.uuid);
     const {described, data} = this.current({fresh});
-    if (!data) throw new CatalogError('not-ready');
     const entry = data.entries.get(uuid);
     if (!entry) throw new CatalogError('outside-index');
     if (request.excluded ? !entry.key : !this.state.excluded.includes(uuid)) {
@@ -922,12 +910,23 @@ export class CatalogService {
       : this.state.excluded.filter(id => id !== uuid);
     const after = buildDescribedGroupingCatalog(described, this.state.active, {excluded});
     const beforeKey = entry.key, afterKey = after.entries.get(uuid)?.key ?? null;
-    const beforeMembers = beforeKey ? (data.groups.get(beforeKey) ?? []).map(e => e.uuid) : [uuid];
-    const afterMembers = afterKey ? (after.groups.get(afterKey) ?? []).map(e => e.uuid) : [uuid];
-    for (const key of new Set([beforeKey, afterKey].filter(/** @returns {k is string} */ k => Boolean(k)))) {
-      if (this.state.active?.groups[key]?.members.some(id => !described.has(id))) throw new CatalogError('incomplete-group');
+    const beforeMembers = beforeKey ? (data.groupRecords.get(beforeKey)?.members.slice().sort() ?? []) : [uuid];
+    const afterMembers = afterKey ? (after.groupRecords.get(afterKey)?.members.slice().sort() ?? []) : [uuid];
+    // Restoring a formerly excluded competitor can dissolve a group even if
+    // the restored UUID is independent both before and after the change.
+    const affectedKeys = new Set([beforeKey, afterKey]);
+    for (const [id, old] of data.entries) {
+      const nextKey = after.entries.get(id)?.key ?? null;
+      if (old.key !== nextKey) { affectedKeys.add(old.key); affectedKeys.add(nextKey); }
     }
-    const members = [...new Set([...beforeMembers, ...afterMembers])].sort();
+    const memberIds = new Set([uuid]);
+    for (const key of affectedKeys) {
+      if (!key) continue;
+      if (this.state.active?.groups[key]?.members.some(id => !described.has(id))) throw new CatalogError('incomplete-group');
+      for (const id of data.groupRecords.get(key)?.members ?? []) memberIds.add(id);
+      for (const id of after.groupRecords.get(key)?.members ?? []) memberIds.add(id);
+    }
+    const members = [...memberIds].sort();
     const evidence = members.map(id => {
       const e = /** @type {DescribedEntry} */ (described.get(id));
       return {uuid: id, fingerprint: e.fingerprint, nameFingerprint: e.nameFingerprint,
@@ -947,24 +946,13 @@ export class CatalogService {
   }
 
   /**
-   * @param {ReviewSnapshot | null} snapshot
-   * @param {readonly string[]} excluded
-   * @returns {{ records: Record<string, { key: string | null; reason: ReviewReason | string | null }>; groups: Record<string, { members: string[]; risk?: 'implementation' | null }> }}
+   * @param {ReturnType<typeof buildDescribedGroupingCatalog>} data
    */
-  effectiveSnapshot(snapshot, excluded) {
-    const {described} = this.current();
-    const data = buildDescribedGroupingCatalog(described, snapshot, {excluded});
-    /** @type {Record<string, { key: string | null; reason: ReviewReason | string | null }>} */
-    const records = {};
+  effectiveSnapshot(data) {
+    /** @type {Record<string, { key: string | null; reason: string | null }>} */
+    const records = Object.create(null);
     for (const [id, e] of data.entries) records[id] = {key: e.key, reason: e.reason};
-    /** @type {Record<string, any>} */
-    const groups = {};
-    for (const [key, entries] of data.groups) {
-      const memberIds = new Array(entries.length);
-      for (let i = 0; i < entries.length; i++) memberIds[i] = entries[i].uuid;
-      groups[key] = {...snapshot?.groups[key], members: memberIds};
-    }
-    return {records, groups};
+    return {records, groups: Object.fromEntries(data.groupRecords)};
   }
 
   /**
@@ -982,15 +970,16 @@ export class CatalogService {
       if (oldest !== undefined) this.previews.delete(oldest);
     }
     this.previews.set(id, {snapshot, options: {...options}, revision: this.state.revision, decision, exclusion});
-    const results = this.current().results;
+    const {results, described, data} = this.current();
     /** @type {Map<string, string | undefined>} */
     const names = new Map();
     for (let i = 0; i < results.length; i++) {
       const item = results[i].item;
       names.set(canonicalUuid(item), item.name);
     }
-    const projected = exclusion ? this.effectiveSnapshot(snapshot, exclusion.excluded) : snapshot;
-    const before = exclusion ? this.effectiveSnapshot(this.state.active, this.state.excluded) : this.state.active;
+    const projected = this.effectiveSnapshot(buildDescribedGroupingCatalog(described, snapshot,
+      {excluded: exclusion?.excluded ?? this.state.excluded}));
+    const before = this.effectiveSnapshot(data);
     let retained = 0;
     const snapRecords = snapshot?.records;
     if (snapRecords) {
@@ -998,7 +987,7 @@ export class CatalogService {
     }
     /** @type {CatalogPreview['groups']} */
     const groups = [];
-    const projGroups = projected?.groups ?? {};
+    const projGroups = projected.groups;
     for (const key in projGroups) {
       if (!Object.hasOwn(projGroups, key)) continue;
       const group = /** @type {ReviewGroup} */ (projGroups[key]);
@@ -1007,11 +996,11 @@ export class CatalogService {
         const uuid = group.members[i];
         memberObjs[i] = {uuid, name: names.get(uuid)};
       }
-      groups.push({key, ...group, members: memberObjs});
+      groups.push({key, ...group, context: cloneContext(group.context), members: memberObjs});
     }
     /** @type {CatalogPreview['independent']} */
     const independent = [];
-    const projRecords = projected?.records ?? {};
+    const projRecords = projected.records;
     for (const uuid in projRecords) {
       if (!Object.hasOwn(projRecords, uuid)) continue;
       const record = projRecords[uuid];
@@ -1020,6 +1009,7 @@ export class CatalogService {
     const status = /** @type {CatalogStatus & { ruleVersion: number; revision: number; generation: number }} */ (this.getStatus());
     return {
       id, ...status,
+      applicable: Boolean(decision || exclusion || (snapshot && Object.keys(snapshot.records).length)),
       decision: decision ? clonePlain(decision) : null,
       exclusion: exclusion ? {
         request: {...exclusion.request},
@@ -1029,7 +1019,7 @@ export class CatalogService {
         restored: exclusion.restored
       } : null,
       retained,
-      diff: groupingDiff(before, projected ?? {records: {}, groups: {}}),
+      diff: groupingDiff(before, projected),
       groups,
       independent
     };
@@ -1119,6 +1109,7 @@ export class CatalogService {
     if (!preview || preview.revision !== this.state.revision || !expected || !snapshotsEqual(expected, preview.snapshot)) {
       throw new CatalogError('preview-stale', 'The index or review changed; preview again');
     }
+    if (!preview.decision && !Object.keys(expected.records).length) return this.getStatus();
     return this.commit(preview.snapshot, this.state.excluded, undefined, 'apply');
   }
 

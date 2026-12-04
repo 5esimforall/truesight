@@ -10,7 +10,7 @@
  * @typedef {import('../../../types/api-v1.d.ts').ReviewSnapshot} ReviewSnapshot
  * @typedef {import('../../../types/internal.d.ts').DescribedEntry} DescribedEntry
  * @typedef {import('../../../types/internal.d.ts').NameEvidenceItem} NameEvidenceItem
- * @typedef {Map<string, string | null | { key?: string | null }>} KeyMap
+ * @typedef {Map<string, string | null | { key?: string | null; effectiveReason?: string | null }>} KeyMap
  */
 const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
 const MULTISPACE = /\s\s+|[\t\r\n\f\v]/;
@@ -76,7 +76,7 @@ export function nameEvidence(item, indexed, original, identifier) {
   const evidence = [];
   const displayKey = normalizeName(item.name);
   if (displayKey && typeof item.name === 'string') evidence.push({key: displayKey, value: item.name, source: 'display'});
-  const neptuniumEnglish = (/** @type {unknown} */ v) => (typeof v === 'string' && ENGLISH_ORIGINAL.test(v.trim()) ? v : undefined);
+  const neptuniumEnglish = (/** @type {unknown} */ v) => (typeof v === 'string' && ENGLISH_ORIGINAL.test(normalizeName(v)) ? v : undefined);
   const originals = [
     indexed.originalName,
     indexed.flags?.babele?.originalName,
@@ -99,7 +99,7 @@ export function nameEvidence(item, indexed, original, identifier) {
   }
   // Only a complete, corroborated bilingual pair can supply a translated name.
   if (typeof item.name === 'string' && (item.name.indexOf(' ') !== -1 || /\s/.test(item.name))) {
-    const bilingual = item.name.match(BILINGUAL_PREFIX);
+    const bilingual = item.name.normalize('NFKC').match(BILINGUAL_PREFIX);
     if (bilingual) {
       const engNorm = normalizeName(bilingual[2]);
       const origNorm = original && original === indexed.originalName ? firstOrigKey : original ? normalizeName(original) : '';
@@ -137,6 +137,12 @@ function keyOf(keys, id) {
   const v = keys.get(id);
   if (v === undefined || v === null || typeof v === 'string') return v ?? null;
   return v.key ?? null;
+}
+
+/** @param {KeyMap} keys @param {string} id */
+function isDeterministic(keys, id) {
+  const entry=keys.get(id);
+  return entry != null && typeof entry === 'object' && entry.effectiveReason === 'deterministic';
 }
 
 /**
@@ -207,7 +213,8 @@ const domainOf=e=>e.documentType!=='Item'?e.documentType:ruleKinds.has(e.type)?e
  */
 export function compareRelationship(a,b,{keys=new Map(),decisions=[]}={}) {
   const ka=keyOf(keys,a.uuid);
-  if(ka&&ka===keyOf(keys,b.uuid))return {status:'grouped',basis:'reviewed-group'};
+  if(ka&&ka===keyOf(keys,b.uuid))return {status:'grouped',
+    basis:isDeterministic(keys,a.uuid)||isDeterministic(keys,b.uuid)?'deterministic':'reviewed-group'};
   const explicit=decisions.find(d=>d.kind==='different'&&separatedBy(d,a.uuid,b.uuid));
   if(explicit)return {status:'separate',basis:'user',reason:explicit.reason};
   // Conflicting source evidence cannot prove a generation boundary. Unknown
@@ -244,7 +251,7 @@ export function comparePair(a,b,options={}) {
  * @param {readonly ReviewDecision[]} decisions
  * @returns {Map<string, Array<[string, number]>>}
  */
-function buildDecisionSides(decisions) {
+export function buildDecisionSides(decisions) {
   /** @type {Map<string, Array<[string, number]>>} */
   const sides = new Map();
   for (let i = 0; i < decisions.length; i++) {
@@ -263,7 +270,7 @@ function buildDecisionSides(decisions) {
   return sides;
 }
 
-// Cells share applied membership and every input that can explain separation.
+// Cells share effective membership, its basis and every input that can explain separation.
 // Comparing representatives avoids quadratic scans of large edition families;
 // member-level differences are still computed for each displayed pair.
 /**
@@ -279,10 +286,11 @@ function relationshipCells(members,described,keys,sides) {
   for(let i=0;i<members.length;i++) {
     const id=members[i], e=/** @type {DescribedEntry} */ (described.get(id)), memberSides=sides.get(id);
     const k=keyOf(keys,id);
+    const automatic=isDeterministic(keys,id);
     const typeWarn=e.warning==='unknown-type'||e.warning==='type-context';
     const signature=memberSides
-      ? json([k??id,e.rules,e.sourceConflict,e.documentType,e.type,typeWarn,memberSides])
-      : `${k??id}\0${e.rules}\0${e.sourceConflict}\0${e.documentType}\0${e.type}\0${typeWarn}`;
+      ? json([k??id,automatic,e.rules,e.sourceConflict,e.documentType,e.type,typeWarn,memberSides])
+      : `${k??id}\0${automatic}\0${e.rules}\0${e.sourceConflict}\0${e.documentType}\0${e.type}\0${typeWarn}`;
     let cell=cells.get(signature);
     if(!cell){cell=[];cells.set(signature,cell);}
     cell.push(id);
@@ -300,9 +308,10 @@ function* cellPairs(cells) {
  * @param {Map<string, DescribedEntry>} described
  * @param {KeyMap} keys
  * @param {readonly ReviewDecision[]} [decisions]
+ * @param {{includeDeterministic?: boolean}} [options]
  * @returns {NameSetSummary[]}
  */
-export function buildNameSets(described, keys, decisions=[]) {
+export function buildNameSets(described, keys, decisions=[], {includeDeterministic=false}={}) {
   /** @type {Map<string, string | Set<string>>} */
   const buckets=new Map();
   /** @type {Map<string, NameSetSummary>} */
@@ -344,7 +353,8 @@ export function buildNameSets(described, keys, decisions=[]) {
           if(i===j && cells[i].length<=1)continue;
           const leftEntry=/** @type {DescribedEntry} */ (described.get(cells[i][0]));
           const rightEntry=/** @type {DescribedEntry} */ (described.get(cells[j][0]));
-          if(compareRelationship(leftEntry,rightEntry,{keys,decisions:current}).status==='pending'){pending=true;break outerCheck;}
+          const pair=compareRelationship(leftEntry,rightEntry,{keys,decisions:current});
+          if(pair.status==='pending'||(includeDeterministic&&pair.basis==='deterministic')){pending=true;break outerCheck;}
         }
       }
     }

@@ -4,7 +4,7 @@ import {createPlutoniumCnProvider} from './providers/plutonium-cn.mjs';
 import {createPublisher} from './catalog/publisher.mjs';
 import {CatalogService, CatalogError} from './catalog/service.mjs';
 import {GROUP_INDEX_FIELDS, canonicalUuid} from './catalog/identity.mjs';
-import {classifyChange, isLocalDocumentChange, isEmbeddedActorItem, isTokenDocument, isNonCharacterActor, INDEXED_DOCUMENT_TYPES} from './changes.mjs';
+import {classifyChange, isLocalDocumentChange, isEmbeddedActorItem, isTokenDocument, INDEXED_DOCUMENT_TYPES} from './changes.mjs';
 
 /**
  * @typedef {import('../../types/api-v1.d.ts').CatalogStatus} CatalogStatus
@@ -313,7 +313,7 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
   game.settings.register(MODULE_ID, key, {scope: 'world', config: false, type: Object, default: null,
     onChange: (/** @type {PersistedReviewSetting | null} */ value) => service?.receive(value, value?.operation ?? 'review')});
   for (const type of documentTypes) {
-    const fields = type === 'Item' ? ITEM_FIELDS : ['system.source', '_stats.compendiumSource', 'flags.neptunium.englishName'];
+    const fields = type === 'Item' ? ITEM_FIELDS : ['system.source', '_stats.compendiumSource', 'originalName', 'flags.babele.originalName', 'flags.neptunium.englishName'];
     const entryConfig = docConfig(type);
     if (!entryConfig?.compendiumIndexFields) continue;
     for (const field of fields) if (!entryConfig.compendiumIndexFields.includes(field)) entryConfig.compendiumIndexFields.push(field);
@@ -364,7 +364,10 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
         indexed = qi.search('', () => true, Number.MAX_SAFE_INTEGER);
         indexRevision = service.revisions.index; indexIdentity = identity; visible = null;
         lastDirty = dirtyUuids;
-        dirtyUuids = new Set();
+        // Another hook can read us before QI finishes updating the same item
+        // object. Replay these dirty UUIDs at the deferred notification.
+        dirtyUuids = service.pendingChange?.deferred && service.pendingChange.indexChanged
+          ? (lastDirty && new Set(lastDirty)) : new Set();
         rowPackIds = new Array(indexed.length);
         uniquePackIds = [];
         nonPackIndices = [];
@@ -504,7 +507,7 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
   /**
    * @param {string} reason
    * @param {readonly ChangeDomain[] | undefined} changes
-   * @param {{ index?: boolean; uuid?: string | null; full?: boolean; packs?: boolean; affectsNames?: boolean }} [options]
+   * @param {{ index?: boolean; uuid?: string | null; full?: boolean; packs?: boolean; affectsNames?: boolean; namesAffectIdentity?: boolean }} [options]
    */
   const invalidate = (reason, changes, options = {}) => {
     if (options.index !== false && (!changes || changes.some(d => ['identity', 'names', 'access', 'display'].includes(d)))) {
@@ -535,19 +538,20 @@ export function createRuntime({game, hooks, config, quickInsert = () => globalTh
       if (!changes.length) return;
       const local = isLocalDocumentChange(event, document, {indexedTypes});
       const embeddedActorItem = isEmbeddedActorItem(event, document) && !embeddedIndexing;
-      const embeddedNpcItem = isEmbeddedActorItem(event, document) && document?.type !== 'class' && isNonCharacterActor(document.parent);
       const isItem = /^(?:create|update|delete)Item$/.test(event);
       const isCompendiumOrFolder = /^(?:create|update|delete)(?:Compendium|Folder)$/.test(event);
       const affectsNames = changes.includes('names') || changes.includes('access')
         || isCompendiumOrFolder
-        || (isItem && !embeddedNpcItem && (!local || ['class', 'subclass', 'race', 'background'].includes(document?.type) || typeof document?.name !== 'string'));
+        // Even an English-only indexed Item can change which compendium
+        // siblings are unique. Invalidate name plans, not the local pack cache.
+        || (isItem && changes.includes('identity'));
       const uuid = !changes.includes('access') && !isCompendiumOrFolder && event !== 'updateUser' && event !== 'updateSetting'
         && !(embeddedIndexing && event === 'updateActor')
         ? documentUuid(event, document) : null;
       invalidate(event, changes, {
         packs: !local,
         index: !embeddedActorItem,
-        affectsNames,
+        affectsNames, namesAffectIdentity: false,
         uuid,
         full: uuid === null
       });

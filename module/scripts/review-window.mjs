@@ -128,8 +128,10 @@ export function reviewWindowClass() {
    /** @type {Map<typeof choices[number], HTMLButtonElement>} */
    const filterButtons=new Map();
    for(const key of choices){const b=button(`UI.Filter.${key}`,()=>{filter=key;page=0;selected=undefined;pairOffset=0;render();});filterButtons.set(key,b);filters.append(b);}
+   const includeDeterministic=node('input');includeDeterministic.type='checkbox';
+   const deterministicOption=node('label');deterministicOption.append(includeDeterministic,node('span',t('Names.IncludeDeterministic')));
    const prev=button('UI.Previous',()=>{page--;render();}), next=button('UI.Next',()=>{page++;render();}), pageLabel=node('span');pagination.append(prev,pageLabel,next);
-   const refreshActions=()=>{const s=catalog.getStatus();rebuild.disabled=busy||!['ready','unreviewed'].includes(s.status);apply.disabled=busy||!s.canPublish||!preview||mode!=='preview';discard.disabled=busy;pending.disabled=busy||!preview;current.disabled=busy;undo.disabled=busy||!s.canPublish||!s.canUndo;risk.disabled=busy;for(const b of filterButtons.values())b.disabled=busy;};
+   const refreshActions=()=>{const s=catalog.getStatus();rebuild.disabled=busy||!['ready','unreviewed'].includes(s.status);apply.disabled=busy||!s.canPublish||!preview?.applicable||mode!=='preview';discard.disabled=busy;pending.disabled=busy||!preview;current.disabled=busy;undo.disabled=busy||!s.canPublish||!s.canUndo;risk.disabled=busy;for(const b of filterButtons.values())b.disabled=busy;};
    /** @param {string} id */
    const member=(id)=>{
     const rawEntry=view?.entries.get(id);
@@ -185,15 +187,20 @@ export function reviewWindowClass() {
    /** @param {AnyDisplayRow | undefined} row */
    const populateDetail = row => {detail.replaceChildren();
     if(mode==='preview' && view)renderDecisionPreview({preview,detail,view,t,node});
-    if(mode==='preview' && preview?.exclusion) {
+    if(mode==='preview' && preview?.exclusion && view) {
       const change=preview.exclusion,section=node('section',null,'ts-risk ts-exclusion-preview');
       section.setAttribute('role','status');section.tabIndex=-1;
       section.append(node('h2',t(change.request.excluded?'Exclusion.PreviewExclude':'Exclusion.PreviewRestore')),
         node('p',t('Exclusion.Scope')),node('h3',t('Exclusion.Target')),member(change.request.uuid),
         node('h3',t('UI.Before')));
-      for(const id of change.beforeMembers)section.append(member(id));
-      section.append(node('h3',t('UI.After')));
       const affected=new Set(change.members);
+      for(const group of view.groups.values()) if (group.members.some(id=>affected.has(id))) {
+        const groupSection=node('section',null,'ts-exclusion-group');
+        groupSection.append(node('h4',t('UI.Members',{count:group.members.length})));
+        for(const id of group.members)groupSection.append(member(id));section.append(groupSection);
+      }
+      for(const id of affected)if(!view.entries.get(id)?.key)section.append(member(id));
+      section.append(node('h3',t('UI.After')));
       for(const group of preview.groups.filter(g=>g.members.some(m=>affected.has(m.uuid)))) {
         const groupSection=node('section',null,'ts-exclusion-group');
         groupSection.append(node('h4',t('UI.Members',{count:group.members.length})));
@@ -210,7 +217,7 @@ export function reviewWindowClass() {
       for(const [index,side] of (row.sides??[row.members]).entries()){if(row.sides)detail.append(node('h3',t('Names.Side',{number:index+1})));for(const id of side)detail.append(member(id));}
       detail.append(button('Names.Revoke',()=>{preview=catalog.previewNameDecision({kind:'revoke',key:row.key});mode='preview';filter='names';page=0;selected=undefined;pairOffset=0;render();}));return;
     }
-    if(row && 'nameReview' in row && row.nameReview && view){renderNameSet({row,detail,view,previewId:mode==='preview'?preview?.id:undefined,catalog,t,node,button,member,pairOffset,drafts:nameDrafts,ruleEvidence,
+    if(row && 'nameReview' in row && row.nameReview && view){renderNameSet({row,detail,view,includeDeterministic:includeDeterministic.checked,previewId:mode==='preview'?preview?.id:undefined,catalog,t,node,button,member,pairOffset,drafts:nameDrafts,ruleEvidence,
       onPairPage:offset=>{pairOffset=offset;render();},onDecision:request=>{
         preview=catalog.previewNameDecision(request);mode='preview';filter='names';page=0;selected=undefined;pairOffset=0;render();
       }});return;}
@@ -255,7 +262,7 @@ export function reviewWindowClass() {
     const previewRef = isPreview ? preview : null;
     if (renderCache && renderCache.view === currentView && renderCache.preview === previewRef) return renderCache;
     const rows = reviewRows(currentView, previewRef);
-    const names = catalog.readNameReview({previewId: previewRef?.id});
+    const names = catalog.readNameReview({previewId: previewRef?.id,includeDeterministic:includeDeterministic.checked});
     /** @type {NameReviewRow[]} */
     const nameRows = names.sets.map(set => ({...set, nameReview: true}));
     /** @type {Set<string>} */
@@ -317,6 +324,7 @@ export function reviewWindowClass() {
     const matchedNames=filter==='names'
       ?(needle?nameRows.filter(row=>[row.name,...row.matches,...row.members.flatMap(entryNames)].join(' ').toLocaleLowerCase().includes(needle)):nameRows)
       :nameRows;
+    deterministicOption.hidden=filter!=='names';
     reason.hidden=filter!=='independent';const reasonValue=reason.value;reason.replaceChildren();
     for(const key of model.independentReasons){const option=node('option',key?t('Grouping.Review.'+key):t('UI.AllReasons'));option.value=key;reason.append(option);}reason.value=reasonValue;
     /** @type {NameDecisionRow[]} */
@@ -379,9 +387,10 @@ export function reviewWindowClass() {
     summary.textContent=filter==='decisions'?t('Names.DecisionCount',{count:decisionRows.length}):filter==='names'?t(isPreview?'Names.PreviewSummary':'Names.Summary',{sets:matchedNames.length,entries:new Set(matchedNames.flatMap(row=>row.members)).size}):isPreview&&preview?t('UI.Diff',preview.diff):t('UI.Revision',{revision:activeView.revision,groups:activeView.groups.size});
     showDetail(slice.find(r=>r.key===selected));refreshActions();
    };
+   includeDeterministic.onchange=()=>{renderCache=null;page=pairOffset=0;selected=undefined;render();};
    reason.onchange=()=>{page=0;selected=undefined;render();};
    search.oninput=()=>{page=0;selected=undefined;render();};risk.onchange=()=>{if(preview){resetPreview();render();error.textContent=t('UI.Stale');}};
-   rail.append(list,pagination);body.append(rail,detail);actions.append(discard,apply);footer.append(summary,actions);root.append(toolbar,message,search,filters,reason,error,body,footer);
+   rail.append(list,pagination);body.append(rail,detail);actions.append(discard,apply);footer.append(summary,actions);root.append(toolbar,message,search,filters,deterministicOption,reason,error,body,footer);
    if(this.reviewHook !== null)Hooks.off('truesightChanged',this.reviewHook);
    this.reviewHook=Hooks.on('truesightChanged',change=>{if(change.reason!=='review-reset'&&!catalog.affects(change,['publication'])&&view?.revisions&&change.revisions&&view.revisions.index===change.revisions.index&&view.revisions.sources===change.revisions.sources&&view.revisions.review===change.revisions.review&&view.revisions.access===change.revisions.access)return;ruleEvidence.clear();if(!catalog.getStatus().canManage){void this.close();return;}const invalid=catalog.affects(change,['identity','access','review','sources','publication'])||Boolean(preview?.decision&&catalog.affects(change,['names']));const stale=invalid&&Boolean(preview);if(invalid)nameDrafts.clear();if(invalid&&preview)resetPreview();if(change.reason==='review-reset')error.textContent='';load();if(stale&&!busy)error.textContent=t('UI.Stale');});
    for(const menu of [options,more])menu.ontoggle=()=>{if(menu.open)for(const other of [options,more])if(other!==menu)other.open=false;};

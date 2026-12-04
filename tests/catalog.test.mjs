@@ -176,7 +176,7 @@ test('name evidence works without a Chinese translation module and never fetches
   assert.deepEqual(core.collectNamePairs(new Map(),corpus.titleIndex,new Set(),['provider.actions']),[]);
 });
 
-test('ordinary updates preserve previews; identity and access invalidate synchronously before deferred publication', async () => {
+test('unrelated updates preserve previews; indexed name, identity and access evidence invalidate stale previews', async () => {
   const f=runtimeFixture();f.qi.hasIndex=true;
   let notices=0;f.hooks.on('truesightChanged',()=>notices++);
   const preview=f.service.preview();
@@ -187,8 +187,8 @@ test('ordinary updates preserve previews; identity and access invalidate synchro
   f.rows[0].item.name='Changed display';
   f.hooks.callAll('updateItem',{}, {name:'Changed display'});
   await new Promise(resolve=>setTimeout(resolve,5));
-  assert.equal(notices,1);assert.ok(f.service.previews.has(preview.id));
-  await f.service.apply(preview.id);
+  assert.equal(notices,1);assert.equal(f.service.previews.has(preview.id),false);
+  await assert.rejects(f.service.apply(preview.id),{code:'preview-stale'});
   const next=f.service.preview();
   f.hooks.callAll('updateItem',{}, {'system.school':'evo'});
   await assert.rejects(f.service.apply(next.id),{code:'preview-stale'});
@@ -206,7 +206,7 @@ test('batched notifications retain all domains and immediate access revocation f
   f.service.invalidate('image',['display'],{defer:true});
   assert.equal(f.events.length,0);
   await new Promise(resolve=>setTimeout(resolve,5));
-  assert.equal(f.events.length,1);assert.deepEqual(f.events[0].changes.sort(),['display','names']);
+  assert.equal(f.events.length,1);assert.deepEqual(f.events[0].changes.sort(),['display','identity','names']);
   f.service.invalidate('rename',['names'],{defer:true});
   f.service.invalidate('permission',['access']);
   assert.equal(f.events.length,2);
@@ -1192,4 +1192,41 @@ test('catalog propagates pack delivery tier tags without altering grouping finge
   assert.equal(corpus.indexes.has('invalid.spells'), true);
   assert.equal(corpus.indexes.has('fallback.spells'), false);
   assert.equal(corpus.sources.has('fallback.spells'), false);
+});
+
+test('settled index, source and access notifications refresh deterministic membership for both consumers without publishing review', async t => {
+  const f=runtimeFixture(), s=f.service, [a,b]=f.rows;
+  f.qi.hasIndex=true; f.rows.splice(2); t.after(()=>s.destroy());
+  b.item.package='srd.spells'; b.item.uuid='Compendium.srd.spells.Item.srd';
+  f.game.packs.set(b.item.package,{visible:true});
+  const notices=[];
+  f.hooks.on('truesightChanged',change=>{
+    const member=s.readMembership([a.item.uuid]).entries.get(a.item.uuid);
+    notices.push({changes:change.changes, key:member.key});
+  });
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,5));
+  const key=s.getMember(a.item.uuid).key; assert.ok(key);
+  const untouched=s.metadataCache.described.get(a.item.uuid);
+  // Simulate a competing early read and a later in-place QI hook update.
+  f.hooks.callAll('updateItem',b.item,{'flags.neptunium.englishName':'Unrelated'});
+  assert.equal(s.getMember(a.item.uuid).key,key);
+  b.item.flags={neptunium:{englishName:'Unrelated'}};
+  await settle();
+  assert.deepEqual(notices.at(-1),{changes:['identity','names'], key:null});
+  assert.equal(s.metadataCache.described.get(a.item.uuid),untouched);
+  delete b.item.flags;
+  b.item.system.source.book='Unregistered Book';
+  f.hooks.callAll('updateItem',b.item,{'system.source.book':'Unregistered Book'});
+  await settle(); assert.equal(s.read().groups.size,0);
+  const unregister=s.registerPublications('fixture',[{id:'srd51',label:'SRD 5.1',title:'System Reference Document 5.1',aliases:['Unregistered Book']}]);
+  assert.ok(notices.at(-1).changes.includes('sources'));assert.equal(notices.at(-1).key,key);
+  unregister(); assert.equal(notices.at(-1).key,null);
+  b.item.system.source.book='SRD 5.1'; f.hooks.callAll('updateItem',b.item,{'system.source.book':'SRD 5.1'});
+  await settle(); assert.equal(notices.at(-1).key,key);
+  f.game.packs.get(b.item.package).visible=false;
+  f.hooks.callAll('updateCompendium',{}, {ownership:{default:0}});
+  assert.ok(notices.at(-1).changes.includes('access')); assert.equal(notices.at(-1).key,null);
+  assert.equal(s.getMember(b.item.uuid).status,'not-indexed');
+  assert.ok(notices.every(n=>!n.changes.includes('review'))); assert.equal(s.revisions.review,0);
+  assert.equal(s.state.revision,0); assert.equal(f.settings.get('truesight.review'),null);
 });

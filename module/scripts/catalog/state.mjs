@@ -13,7 +13,8 @@ import { GROUP_RULE_VERSION } from './identity.mjs';
 const REVIEW_REASON_LIST = [
   'no-match', 'awaiting-review', 'edition', 'source', 'rules', 'identifier', 'spell', 'identity',
   'excluded', 'unknown-type', 'type-context', 'owner-context', 'context-conflict', 'context-difference',
-  'context-size', 'origin', 'retained-members', 'provider-loading', 'provider-unavailable', 'provider-identity'
+  'context-size', 'origin', 'retained-members', 'provider-loading', 'provider-unavailable', 'provider-identity',
+  'deterministic' // Projection reason; append only, never renumber persisted reason codes.
 ];
 const REVIEW_REASON_INDEX = new Map(REVIEW_REASON_LIST.map((reason, index) => [reason, index]));
 const HASHED_FINGERPRINT_RE = /^h1:[A-Za-z0-9_-]{22}$/;

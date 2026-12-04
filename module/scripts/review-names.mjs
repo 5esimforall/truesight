@@ -14,6 +14,7 @@
  *   detail: HTMLElement;
  *   view: CatalogReadResult;
  *   previewId?: string;
+ *   includeDeterministic?: boolean;
  *   catalog: TruesightCatalogApi;
  *   t: (key: string, data?: object) => string;
  *   node: NodeFactory;
@@ -27,8 +28,8 @@
  * }} RenderNameSetOptions
  */
 /** @param {RenderNameSetOptions} options */
-export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,member,onDecision,drafts,pairOffset=0,onPairPage,ruleEvidence=new Map()}) {
-  const set=catalog.readNameSet(row.key,{previewId,offset:pairOffset});
+export function renderNameSet({row,detail,view,previewId,includeDeterministic,catalog,t,node,button,member,onDecision,drafts,pairOffset=0,onPairPage,ruleEvidence=new Map()}) {
+  const set=catalog.readNameSet(row.key,{previewId,includeDeterministic,offset:pairOffset});
   /** @param {unknown} value @returns {string} */
   const format=value=>value==null||value===''?t('Names.Unknown'):typeof value==='object'?JSON.stringify(value):String(value);
   /** @param {string} id @returns {string} */
@@ -109,7 +110,7 @@ export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,m
         :`${t('Names.Field.'+clue.field)}: ${format(clue.left)} ↔ ${format(clue.right)}`));
       section.append(clues);
     }
-    if(pair.status==='pending'&&!previewId) {
+    if((pair.status==='pending'||pair.basis==='deterministic')&&!previewId) {
       const explanation=node('textarea');explanation.maxLength=1000;explanation.rows=2;
       explanation.placeholder=t('Names.DecisionReason');explanation.setAttribute('aria-label',t('Names.DecisionReason'));
       const controls=node('div',null,'ts-actions');
@@ -118,7 +119,8 @@ export function renderNameSet({row,detail,view,previewId,catalog,t,node,button,m
       const draftKey=JSON.stringify([pair.left,pair.right]);explanation.value=drafts.get(draftKey)??'';
       same.disabled=different.disabled=!explanation.value.trim();
       explanation.oninput=()=>{drafts.set(draftKey,explanation.value);same.disabled=different.disabled=!explanation.value.trim();};
-      controls.append(same,different);section.append(explanation,controls);
+      if(pair.status==='pending')controls.append(same);
+      controls.append(different);section.append(explanation,controls);
     }
     detail.append(section);
   }

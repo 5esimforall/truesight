@@ -171,7 +171,7 @@ test('applying and reloading records every entry, leaves no supported type perpe
   s.dispose();reloaded.dispose();
 });
 
-test('owner changes invalidate membership and stale previews; display names and automation versions do not',async()=>{
+test('owner changes invalidate reviewed identity; indexed names also invalidate deterministic evidence',async()=>{
   const rows=indomitable(),s=service(rows);await s.apply(s.preview().id);const preview=s.preview();
   rows[0].item.system.advancement=[];
   assert.equal(s.getMember(uuid('native')).key,null);
@@ -184,7 +184,7 @@ test('owner changes invalidate membership and stale previews; display names and 
     assert.ok(GROUP_INDEX_FIELDS.includes('system.'+field),field);
   }
   assert.ok(classifyChange('updateItem',{type:'class'},{name:'战士'}).includes('identity'));
-  assert.ok(!classifyChange('updateItem',{type:'feat'},{name:'不屈'}).includes('identity'));
+  assert.ok(classifyChange('updateItem',{type:'feat'},{name:'不屈'}).includes('identity'));
 });
 
 test('past rule versions and legacy schemaVersion 1 are rejected and invalid-cache reset discards all members and undo instead of migrating',async()=>{

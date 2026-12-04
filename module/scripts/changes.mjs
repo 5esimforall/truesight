@@ -5,7 +5,7 @@ import {DOCUMENT_TYPES} from './catalog/item-identity.mjs';
 
 /** Public notifications describe affected domains, never changed document IDs. */
 /** @type {readonly ChangeDomain[]} */
-export const ALL_CHANGES = Object.freeze(['identity', 'names', 'access', 'sources', 'review', 'display']);
+export const INDEX_CHANGES = Object.freeze(['identity', 'names', 'access', 'sources', 'display']);
 /** @type {readonly string[]} */
 export const INDEXED_DOCUMENT_TYPES = Object.freeze(['Item', ...DOCUMENT_TYPES]);
 const INDEXED_SET = new Set(INDEXED_DOCUMENT_TYPES);
@@ -158,12 +158,12 @@ export function isLocalDocumentChange(event, document, {indexedTypes} = {}) {
 export function classifyChange(event, document, delta, {userId, embeddedIndexing = false, indexedTypes} = {}) {
   if (event === 'updateSetting') {
     const key = document?.key ?? delta?.key;
-    if (!key) return [...ALL_CHANGES];
+    if (!key) return [...INDEX_CHANGES];
     if (/^quick-insert\.(gmOnly|indexingDisabled|embeddedIndexing)$/.test(key)
       || /^core\.(permissions|compendiumConfiguration|moduleConfiguration)$/.test(key)) return ['access'];
     if (key === 'core.language') return ['sources', 'names'];
-    if (/^chris-premades\.(thirdParty|additionalCompendiums|gambitPremades|miscPremades)$/.test(key)
-      || /^(babele|dnd-simplified-chinese-babele-patch)\./.test(key)) return ['names'];
+    if (/^chris-premades\.(thirdParty|additionalCompendiums|gambitPremades|miscPremades)$/.test(key)) return ['names'];
+    if (/^(babele|dnd-simplified-chinese-babele-patch)\./.test(key)) return ['identity', 'names'];
     return [];
   }
   if (/^(?:create|update|delete)Folder$/.test(event)) {
@@ -175,7 +175,7 @@ export function classifyChange(event, document, delta, {userId, embeddedIndexing
       return fields.some(path => ['name', 'type', 'sorting'].some(key => overlaps(path, key))) ? ['names'] : [];
     }
     if (!event.startsWith('update')) return ['names', 'access'];
-    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) return [...ALL_CHANGES];
+    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) return [...INDEX_CHANGES];
     const fields = paths(delta).filter(path => path && path !== '_id');
     /** @param {...string} keys */
     const has = (...keys) => fields.some(path => keys.some(key => overlaps(path, key)));
@@ -230,7 +230,7 @@ export function classifyChange(event, document, delta, {userId, embeddedIndexing
   }
   if (!delta || typeof delta !== 'object' || Array.isArray(delta)) {
     if (docType && docType !== 'Item' && docType !== 'Actor' && !special) return ['identity', 'access', 'display'];
-    return [...ALL_CHANGES];
+    return [...INDEX_CHANGES];
   }
   const fields = paths(delta).filter(path => path && path !== '_id');
   /** @param {...string} keys */
@@ -238,7 +238,7 @@ export function classifyChange(event, document, delta, {userId, embeddedIndexing
   if (event === 'updateUser') {
     return (!document?.id || !userId || document.id === userId) && has('role', 'permissions') ? ['access'] : [];
   }
-  if (event === 'updateCompendium') return [...ALL_CHANGES];
+  if (event === 'updateCompendium') return [...INDEX_CHANGES];
   const local = isLocalDocumentChange(event, document, {indexedTypes});
   /** @type {Set<ChangeDomain>} */
   const result = new Set();
@@ -248,8 +248,10 @@ export function classifyChange(event, document, delta, {userId, embeddedIndexing
     'system.advancement', 'system.rarity', 'system.magicalBonus', '_stats.compendiumSource', 'items')) result.add('identity');
   if (event === 'updateActor' && has('type') && actorHasHanItems(document) !== false) result.add('names');
   if (event === 'updateActor' && has('items') && !isNonCharacterActor(document) && actorHasHanItems(document) !== false) result.add('names');
-  if (event === 'updateItem' && isOwnerItem(document)
-    && has('name', 'originalName', 'flags.babele', 'flags.neptunium.englishName')) result.add('identity');
+  // A corroborated English display/bilingual name or an explicit original
+  // can establish or retract deterministic membership, even without GM review.
+  if (has('name', 'originalName', 'flags.babele.originalName', 'flags.neptunium.englishName')
+    && (event === 'updateItem' || !local || document?._stats?.compendiumSource)) result.add('identity');
   if (has('name', 'originalName', 'flags.babele', 'flags.neptunium.englishName', 'flags.chris-premades.info', 'flags.gambits-premades.gpsUuid', 'folderId')) {
     result.add(event === 'updateItem' && !(embeddedItem && nonCharacterParent && !isClassItem) ? 'names' : 'display');
   }

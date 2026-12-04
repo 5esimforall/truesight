@@ -3,7 +3,8 @@ import { identifySource, prepareSourceEnvironment, extractPackId, extractPackIdF
 import {IDENTITY_FIELDS, DOCUMENT_TYPES, validIdentifier, prepareOwners, itemContext} from "./item-identity.mjs";
 import {fingerprintHash} from "./fingerprint.mjs";
 
-import {decisionCurrent} from './name-review.mjs';
+import {decisionCurrent, buildDecisionSides, normalizeName} from './name-review.mjs';
+import {projectDeterministicCandidate} from './deterministic.mjs';
 
 /**
  * @typedef {import('../../../types/api-v1.d.ts').CanonicalUuidInput} CanonicalUuidInput
@@ -51,7 +52,7 @@ function jsonAtom(value) {
 /** @param {unknown} value */
 const text = value => typeof value === "string" ? value.trim() : "";
 /** @param {unknown} value */
-const english = value => /^[A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*$/.test(text(value));
+const english = value => /^[a-z][a-z0-9\s'’:,()&.!+/-]*$/.test(normalizeName(value));
 /** @param {unknown} value */
 const nameKey = value => {
   const s = text(value);
@@ -173,22 +174,27 @@ function indexEntry(item, uuid, packId, environment, packMeta = null) {
 /**
  * @param {CatalogSearchItem} item
  * @param {Record<string, any>} entry
- * @returns {string}
+ * @param {string | null} identifier
+ * @param {string | null | undefined} supplied
  */
-function originalName(item, entry) {
-  let original = null;
-  if (english(entry.originalName)) original = entry.originalName;
-  else if (english(entry.flags?.babele?.originalName)) original = entry.flags?.babele?.originalName;
-  else if (english(entry.flags?.neptunium?.englishName)) original = entry.flags?.neptunium?.englishName;
-  else if (english(item.originalName)) original = item.originalName;
-  else if (english(item.flags?.babele?.originalName)) original = item.flags?.babele?.originalName;
-  else if (english(item.flags?.neptunium?.englishName)) original = item.flags?.neptunium?.englishName;
-  if (original !== null) return text(original);
+function originalNames(item, entry, identifier, supplied) {
+  // Preserve the attributed spelling for display/risk review. Automatic
+  // correspondence additionally requires unanimous direct English evidence.
+  const fields = [supplied, entry.originalName, entry.flags?.babele?.originalName, entry.flags?.neptunium?.englishName];
+  if (entry !== item) fields.push(item.originalName, item.flags?.babele?.originalName, item.flags?.neptunium?.englishName);
+  let original = '', key = '', conflict = false;
+  for (const field of fields) {
+    if (!english(field)) continue;
+    const normalized = normalizeName(field);
+    if (!original) { original = text(field); key = normalized; }
+    else if (normalized !== key) conflict = true;
+  }
+  if (original) return {original, englishKey: conflict ? '' : key};
   // For untranslated or natively bilingual packs without originalName, require
   // the COMPLETE English segment to reproduce the COMPLETE stored identifier.
   // A bilingual prefix may contain only Han text/separators, never skipped
   // English qualifiers. This is corroboration, not arbitrary tail stripping.
-  const name=text(item.name);
+  const name=text(item.name).normalize("NFKC");
   let candidate;
   if (english(name)) {
     candidate = name;
@@ -196,7 +202,8 @@ function originalName(item, entry) {
     const bilingual = name.match(/^[\p{Script=Han}\s·，、：:（）()《》“”「」『』—-]+\s+([A-Za-z][A-Za-z0-9\s'’:,()&.!+/-]*)$/u);
     candidate = bilingual?.[1];
   }
-  return candidate&&slug(candidate)===item.system?.identifier?text(candidate):"";
+  const corroborated = candidate && slug(candidate) === identifier ? text(candidate) : '';
+  return {original: corroborated, englishKey: normalizeName(corroborated)};
 }
 /**
  * @param {CatalogSearchResult} result
@@ -211,8 +218,11 @@ function describe(result, environment) {
   const indexed=indexEntry(item,uuid,packId,environment,packMeta);
   const system = indexed === item || item.system === indexed.system ? (item.system ?? {}) : !item.system ? (indexed.system ?? {}) : !indexed.system ? item.system : {...item.system,...indexed.system};
   const type=supplied?.type??item.subType??'';
-  const source=identifySource(supplied?{uuid:item.uuid,source:item.source,system:{...system,source:{...system.source,rules:supplied.rules,page:supplied.page}}}:item,environment);
-  const id=supplied?.identifier??identifier(system.identifier),name=supplied?.originalName??originalName(item,indexed);
+  const sourceSystem=supplied ? {...system,source:{...system.source,rules:supplied.rules,page:supplied.page}} : system;
+  const source=identifySource(sourceSystem.source === item.system?.source ? item :
+    {uuid:item.uuid,package:item.package,packageName:item.packageName,source:item.source,system:sourceSystem},environment);
+  const id=supplied?.identifier??identifier(system.identifier);
+  const {original: name, englishKey}=originalNames(item,indexed,id,supplied?.originalName);
   const spell=(!environment.system?.id||environment.system.id==="dnd5e")&&item.documentType==="Item"&&item.subType==="spell";
   const suppliedConflict=Boolean(supplied&&((system.identifier&&system.identifier!==supplied.identifier)||(item.subType&&item.subType!==supplied.type)));
   const suppliedEdition=Boolean(supplied&&['2014','2024'].includes(system.source?.rules)&&system.source.rules!==supplied.rules);
@@ -259,7 +269,7 @@ function describe(result, environment) {
   return {result,uuid,spell,id,rules:source.rules,level:system.level,school:system.school,warning,fingerprint,nameFingerprint,
     subType:item.subType,img:typeof item.img==='string'?item.img:null,contextJson:'null',
     type,system,source,externalContext:supplied?.context,trace:supplied?.trace,
-    nameEvidence:null,_indexed:indexed,_originalName:name,_suppliedName:Boolean(supplied),
+    englishKey,nameEvidence:null,_indexed:indexed,_originalName:name,_suppliedName:Boolean(supplied),
     documentType:item.documentType,sourceConflict:Boolean(suppliedEdition)||["edition-conflict","source-conflict"].includes(source.status),
     origin:text(indexed._stats?.compendiumSource ?? item._stats?.compendiumSource),
     base,suffixBook,names,tags,srd:isSrdItem(item,packId,environment,packMeta),key:null,risk:null,kind:null,
@@ -414,7 +424,7 @@ function addTo(map,key,value) {
   list.push(value);
 }
 
-/** Explicit computation, never invoked by ordinary search/index refresh. */
+/** Construct review records only on request. Projection shares the identity buckets below. */
 /**
  * @param {readonly CatalogSearchResult[]} results
  * @param {CatalogInputEnvironment} [environment]
@@ -443,28 +453,15 @@ function copyEntries(entries) {
  */
 /**
  * @param {Map<string, DescribedEntry>} described
- * @param {{ excluded?: string[] }} [preferences]
- * @param {{ includeRisk?: boolean }} [options]
- * @returns {ReviewSnapshot}
+ * @param {Set<string>} excluded
+ * @param {boolean} includeRisk
+ * @param {Record<string, ReviewRecord>} [records] Review diagnostics, not needed to project strict candidates.
  */
-export function calculateDescribedGrouping(described,preferences=normalizeGrouping(),{includeRisk=false}={}) {
+function groupingCandidates(described, excluded, includeRisk, records) {
   /** @type {Map<string, DescribedEntry | DescribedEntry[]>} */
   const buckets=new Map();
-  const excluded=new Set(preferences.excluded??[]);
-  /** @type {Record<string, ReviewGroup>} */
-  const groups=Object.create(null);
-  /** @type {Record<string, ReviewRecord>} */
-  const records=Object.create(null);
   for(const entry of described.values()) {
-    const isExcluded = excluded.has(entry.uuid);
-    records[entry.uuid] = {
-      fingerprint: entry.fingerprint,
-      nameFingerprint: null,
-      key: null,
-      warning: isExcluded ? "excluded" : entry.warning,
-      reason: isExcluded ? "excluded" : entry.warning ?? /** @type {ReviewReason | null} */ (entry.reason) ?? "no-match"
-    };
-    if(!entry.warning&&!isExcluded&&(entry.groupReason!=='origin'||entry.context?.origin)) {
+    if(!entry.warning&&!excluded.has(entry.uuid)&&(entry.groupReason!=='origin'||entry.context?.origin)) {
       const key=entry.spell?`spell:${entry.rules}:${entry.id}`:
         '['+jsonAtom(entry.documentType)+','+jsonAtom(entry.type)+','+jsonAtom(entry.rules)+','+jsonAtom(entry.groupReason==='origin'?entry.context?.origin:entry.id)+']';
       const existing = buckets.get(key);
@@ -489,7 +486,7 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
         }
       } else {
         const contextJson = m.contextJson ?? (m.context == null ? 'null' : JSON.stringify(m.context));
-        if (key.length + contextJson.length + 1 > 500) {
+        if (records && key.length + contextJson.length + 1 > 500) {
           const rec = records[m.uuid];
           rec.warning = 'context-size';
           rec.reason = 'context-size';
@@ -503,7 +500,7 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
       let spellConflict=false;
       for(let i=1;i<members.length;i++)if(members[i].level!==level0||members[i].school!==school0){spellConflict=true;break;}
       if(spellConflict){
-        for(let i=0;i<members.length;i++){
+        if (records) for(let i=0;i<members.length;i++){
           const rec=records[members[i].uuid];
           rec.warning="spell";
           rec.reason="spell";
@@ -525,10 +522,10 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
         addTo(contexts,contextJson,m);
       }
       for (const [contextJson, compatible] of contexts) {
-        if (contexts.size>1) for (let i=0;i<compatible.length;i++) records[compatible[i].uuid].reason='context-difference';
+        if (records && contexts.size>1) for (let i=0;i<compatible.length;i++) records[compatible[i].uuid].reason='context-difference';
         const contextKey=key.slice(0,-1)+','+contextJson+']';
         if(contextKey.length>500){
-          for (let i=0;i<compatible.length;i++){
+          if (records) for (let i=0;i<compatible.length;i++){
             const rec=records[compatible[i].uuid];
             rec.warning='context-size';
             rec.reason='context-size';
@@ -571,7 +568,36 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
     for(let i=0;i<clusters.length;i++)if(clusters[i]!==root)candidates.delete(clusters[i].key);
     root.members=members;root.risk="implementation";root.reason="source-suffix";
   }
-  for(const candidate of candidates.values())if(candidate.members.length>1) {
+  return candidates.values();
+}
+
+/** @param {DescribedEntry} first @param {ReviewGroup['risk']} risk @param {string} reason @param {string[]} members @returns {ReviewGroup} */
+function groupRecord(first, risk, reason, members) {
+  /** @type {ReviewGroup} */
+  const group = {kind: first.kind ?? 'document', context: first.context, rules: first.rules, risk, reason, members};
+  if (typeof first.level === 'number') group.level = first.level;
+  if (typeof first.school === 'string') group.school = first.school;
+  return group;
+}
+
+/**
+ * @param {Map<string, DescribedEntry>} described
+ * @param {{ excluded?: string[] }} [preferences]
+ * @param {{ includeRisk?: boolean }} [options]
+ * @returns {ReviewSnapshot}
+ */
+export function calculateDescribedGrouping(described,preferences=normalizeGrouping(),{includeRisk=false}={}) {
+  const excluded=new Set(preferences.excluded??[]);
+  /** @type {Record<string, ReviewGroup>} */
+  const groups=Object.create(null);
+  /** @type {Record<string, ReviewRecord>} */
+  const records=Object.create(null);
+  for (const entry of described.values()) {
+    const warning = excluded.has(entry.uuid) ? 'excluded' : entry.warning;
+    records[entry.uuid] = {fingerprint: entry.fingerprint, nameFingerprint: null, key: null, warning,
+      reason: warning ?? /** @type {ReviewReason | null} */ (entry.reason) ?? 'no-match'};
+  }
+  for(const candidate of groupingCandidates(described, excluded, includeRisk, records))if(candidate.members.length>1) {
     const first=candidate.members[0];
     const memberIds=new Array(candidate.members.length);
     for(let i=0;i<candidate.members.length;i++){
@@ -583,17 +609,12 @@ export function calculateDescribedGrouping(described,preferences=normalizeGroupi
       if(candidate.risk)rec.nameFingerprint=e.nameFingerprint;
     }
     memberIds.sort();
-    /** @type {ReviewGroup} */
-    const group={kind:first.kind??'document',context:first.context,rules:first.rules,risk:candidate.risk,reason:candidate.reason,members:memberIds};
-    if (typeof first.level === 'number') group.level = first.level;
-    if (typeof first.school === 'string') group.school = first.school;
-    groups[candidate.key]=group;
+    groups[candidate.key]=groupRecord(first, candidate.risk, candidate.reason, memberIds);
   }
   return {version:1,ruleVersion:GROUP_RULE_VERSION,createdAt:Date.now(),includeRisk,records,groups,decisions:[]};
 }
 
-/** Applied membership only. New/changed/unauthorized records never acquire a
- * family during refresh; names and package versions are not identities. */
+/** Project applied review first, then prove any additional links in the visible index. */
 /**
  * @param {readonly CatalogSearchResult[]} results
  * @param {CatalogInputEnvironment} [environment]
@@ -607,23 +628,30 @@ export function buildGroupingCatalog(results,environment={},snapshot=null,prefer
  * @param {Map<string, DescribedEntry>} described
  * @param {ReviewSnapshot | null} [snapshot]
  * @param {{ excluded?: readonly string[] }} [preferences]
- * @returns {{ entries: Map<string, DescribedEntry>; groups: Map<string, DescribedEntry[]>; groupMemberIds: Map<string, string[]>; changed: number }}
+ * @returns {{ entries: Map<string, DescribedEntry>; groups: Map<string, DescribedEntry[]>; groupRecords: Map<string, ReviewGroup>; changed: number }}
  */
 export function buildDescribedGroupingCatalog(described,snapshot=null,preferences=normalizeGrouping()) {
   const entries=copyEntries(described);
   /** @type {Map<string, DescribedEntry[]>} */
   const groups=new Map();
-  /** @type {Map<string, string[]>} */
-  const groupMemberIds=new Map();
+  /** @type {Map<string, ReviewGroup>} */
+  const groupRecords=new Map();
+  /** @param {string} key @param {DescribedEntry} entry @param {ReviewGroup} [reviewed] */
+  function addMember(key, entry, reviewed) {
+    addTo(groups, key, entry);
+    let record = groupRecords.get(key);
+    if (!record) {
+      // Membership lists belong to this visible projection, never the world snapshot.
+      record = reviewed ? {...reviewed, members: []} : groupRecord(entry, null, 'deterministic', []);
+      groupRecords.set(key, record);
+    }
+    record.members.push(entry.uuid);
+  }
   const excluded=new Set(preferences.excluded??[]);
   const confirmed=new Set();
-  const decisions=snapshot?.decisions;
-  if(decisions?.length){
-    for(let i=0;i<decisions.length;i++){
-      const d=decisions[i];
-      if(d.kind==='same'&&decisionCurrent(d,described))confirmed.add(d.key);
-    }
-  }
+  const decisions=snapshot?.ruleVersion===GROUP_RULE_VERSION
+    ? snapshot.decisions.filter(d=>decisionCurrent(d,described)) : [];
+  for (const d of decisions) if (d.kind==='same') confirmed.add(d.key);
   const snapRecords=snapshot?.records,snapGroups=snapshot?.groups,validRule=snapshot?.ruleVersion===GROUP_RULE_VERSION;
   /** @type {Map<string, Set<string>>} */
   const memberSets=new Map();
@@ -648,17 +676,7 @@ export function buildDescribedGroupingCatalog(described,snapshot=null,preference
     }
     if(inGroup && prevKey && group) {
       entry.key=prevKey;entry.risk=group.risk;entry.kind=group.kind;
-      let bucket=groups.get(prevKey);
-      /** @type {string[]} */
-      let idList;
-      if(!bucket){
-        bucket=[];groups.set(prevKey,bucket);
-        idList=[];groupMemberIds.set(prevKey,idList);
-      }else{
-        idList=/** @type {string[]} */ (groupMemberIds.get(prevKey));
-      }
-      bucket.push(entry);
-      idList.push(entry.uuid);
+      addMember(prevKey, entry, group);
     } else if(current&&previous?.warning&&previous.warning!=="excluded"&&!entry.warning)entry.warning=previous.warning;
     entry.reason=entry.key?null:entry.warning??(current&&previous&&previous.reason!=='excluded'?previous.reason:entry.reason??'awaiting-review');
     entry.status=entry.key?'member':entry.warning==='identity'?'invalidated':
@@ -667,7 +685,18 @@ export function buildDescribedGroupingCatalog(described,snapshot=null,preference
     entry.effectiveReason=inGroup&&group?(group.reason??entry.reason):entry.reason;
   }
   if(snapRecords)for(const uuid in snapRecords)if(Object.hasOwn(snapRecords,uuid)&&!entries.has(uuid))changed++;
-  return {entries,groups,groupMemberIds,changed};
+  const sides = buildDecisionSides(decisions);
+  for (const candidate of groupingCandidates(described, excluded, false)) {
+    for (const [key, additions] of projectDeterministicCandidate(candidate, entries, snapshot, sides)) {
+      for (const entry of additions) {
+        entry.key = key;
+        entry.effectiveReason = entry.reason = 'deterministic';
+        entry.status = 'member';
+        addMember(key, entry);
+      }
+    }
+  }
+  return {entries,groups,groupRecords,changed};
 }
 
 /**

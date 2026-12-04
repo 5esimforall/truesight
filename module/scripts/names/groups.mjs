@@ -74,6 +74,13 @@ export function itemGroups(indexes, catalogFor, localItems = [], extraEvidence =
       rowList.push(row);
     }
   }
+  // Ask the same permission-filtered projection about world and embedded
+  // items. Visible but non-indexed rows receive a null key, never a guessed link.
+  for (const item of localItems) {
+    if (!item.uuid || typeof item.name !== 'string' || !HAN.test(item.name)) continue;
+    items.push({uuid: item.uuid, documentType: 'Item', subType: item.type, name: item.name, system: item.system});
+    rowList.push(item);
+  }
   const entries = catalogFor(items);
   /** @type {Map<string, NameEvidenceEntry[]>} */
   const groups = new Map();
@@ -100,12 +107,6 @@ export function itemGroups(indexes, catalogFor, localItems = [], extraEvidence =
       const ev = nameEvidence(row, uuid, extraEvidence);
       ev.rules = entry.rules ?? row.system?.source?.rules;
       add(key ?? uuid, ev);
-    }
-  }
-  for (let i = 0; i < localItems.length; i++) {
-    const item = localItems[i];
-    if (item.uuid && typeof item.name === 'string' && HAN.test(item.name)) {
-      add(item.uuid, nameEvidence(item, item.uuid, extraEvidence));
     }
   }
   return groups;

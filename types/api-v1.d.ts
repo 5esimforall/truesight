@@ -16,6 +16,7 @@ export type ReviewReason =
   | 'identity'
   | 'excluded'
   | 'no-match'
+  | 'deterministic'
   | 'awaiting-review'
   | 'unknown-type'
   | 'type-context'
@@ -449,6 +450,7 @@ export interface NameDecisionSummary {
 }
 
 export interface NameReviewOptions {
+  includeDeterministic?: boolean;
   previewId?: string | null;
 }
 
@@ -476,8 +478,7 @@ export interface NameReviewSummary {
   previewId: string | null;
 }
 
-export interface NameSetOptions {
-  previewId?: string | null;
+export interface NameSetOptions extends NameReviewOptions {
   offset?: number;
   limit?: number;
 }
@@ -495,7 +496,7 @@ export interface ComparedPair {
   left: string;
   right: string;
   status: 'grouped' | 'separate' | 'pending';
-  basis: 'reviewed-group' | 'user' | 'generation' | 'object' | 'unresolved';
+  basis: 'reviewed-group' | 'deterministic' | 'user' | 'generation' | 'object' | 'unresolved';
   reason?: string;
   clues: PairClue[];
 }
@@ -539,6 +540,7 @@ export interface NameDecisionPreview {
 }
 
 export interface CatalogPreview extends CatalogStatus {
+  applicable: boolean;
   ruleVersion: number;
   revision: number;
   generation: number;
